@@ -49,7 +49,7 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   qwen38's hot experts and the dense models' KV pool are estimates (their loads measure the free VRAM) marked with `~`.
   "Hot experts in VRAM" (`XEN_HOT`) counts experts over all MoE layers, each split over both cards. `m` opens the model list: every directory
   under the models folder (the settings file's `XEN_MODELS_DIR`, empty = the project's `models/`; `--models DIR` for another place) with a
-  `config.json`, grouped by arch, MTP and DFlash drafter
+  `config.json` or (Mistral-style checkpoints) a `params.json`, grouped by arch, MTP and DFlash drafter
   directories left out, checkpoints the engine does not serve greyed; type to filter, or "Other directory" for any path
   (Tab completes). Picking another model opens **that model's own settings file** (your `models/<id>.env`, else the preset
   `models/presets/<id>.env`, found by its `XEN_MODEL` line; the defaults when it has neither, created as

@@ -1052,16 +1052,32 @@ void test_app(const std::string &root) {
     write(models + "/" + name + "/config.json", "{\"model_type\": \"" + type + "\"}");
   }
   write(models + "/moe-a-mtp/mtp-dense.safetensors", "x");
+  // A Mistral-style checkpoint: params.json alone, no config.json. The scan must see it the way the engine's
+  // ModelConfig::load does, and read its shape from the key names that file uses.
+  mkdir((models + "/nemo-p").c_str(), 0755);
+  write(models + "/nemo-p/params.json",
+        "{\"hybrid_layer_pattern\": \"M-M*E\", \"gdp\": {}, \"residual\": {}, \"moe\": {\"num_experts\": 8, "
+        "\"expert_hidden_dim\": 64, \"first_k_dense_replace\": 0}, \"dim\": 128, \"n_layers\": 3, \"head_dim\": 64, "
+        "\"hidden_dim\": 256, \"n_heads\": 4, \"n_kv_heads\": 1, \"vocab_size\": 4096, \"max_position_embeddings\": 131072}");
+  mkdir((models + "/bare-d").c_str(), 0755);  // neither config.json nor params.json: not a checkpoint
   const auto ms = scan_models(models);
-  int q38 = 0, q35 = 0, none = 0, drafters = 0, dflashes = 0;
+  int q38 = 0, q35 = 0, none = 0, nemo = 0, drafters = 0, dflashes = 0;
   for (const auto &m : ms) {
     if (m.drafter) ++drafters;
     else if (m.dflash) ++dflashes;
     else if (m.arch == "qwen38") ++q38;
     else if (m.arch == "qwen35") ++q35;
+    else if (m.arch == "nemochonk") ++nemo;
     else if (m.arch.empty()) ++none;
   }
-  expect(q38 == 1 && q35 == 1 && none == 1 && drafters == 1 && dflashes == 3, "model scan: arch from the registry, MTP and DFlash drafters told apart");
+  expect(q38 == 1 && q35 == 1 && none == 1 && nemo == 1 && drafters == 1 && dflashes == 3,
+         "model scan: arch from the registry over config.json and params.json, MTP and DFlash drafters told apart");
+  const ModelInfo nemo_p = probe_model(models + "/nemo-p");
+  expect(nemo_p.has_config && nemo_p.error.empty() && nemo_p.layers == 3 && nemo_p.hidden == 128 && nemo_p.experts == 8 &&
+             nemo_p.moe_inter == 64 && nemo_p.moe_layers == 3 && nemo_p.max_positions == 131072,
+         "model scan: a params.json checkpoint's shape comes from its own key names (n_layers, dim, moe.num_experts)");
+  expect(probe_model(models + "/bare-d").error == "no config.json or params.json",
+         "model scan: a directory with neither config.json nor params.json names both in its refusal");
   const auto dr = drafters_for(models + "/moe-a");
   expect(dr.size() == 1 && dr[0] == models + "/moe-a-mtp", "drafters: <target>-mtp* siblings");
   const auto df = dflash_drafters(models);
