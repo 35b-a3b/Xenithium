@@ -15,10 +15,10 @@
 #include <optional>
 #include <vector>
 
-#include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -27,7 +27,6 @@
 
 namespace xenithium::arch::qwen35 {
 
-// LmMat / lm_mat / lm_gemm: arch/common/lm_mat.hpp (shared with qwen38's DFlash drafter).
 
 // The step's lm_head as loaded int8 rows, the int4 g128 rows, or the two-stage head:
 // the int4 rows score the whole vocabulary, kernels::head_select_tiles keeps each row's top `tiles` 16-column tiles per
@@ -109,7 +108,7 @@ class Head {
 
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].res; }
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
-  const LmMat &lm_weights(int c) const { return lm_[static_cast<size_t>(c)]; }
+  const kernels::LinearWeights &lm_weights(int c) const { return lm_[static_cast<size_t>(c)]; }
   const bf16 *norm_weight(int c) const { return norm_[static_cast<size_t>(c)]; }
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   // Image input: ids >= base read rows (id - base) of the card's pool (arch::VisionStore's image rows) in every
@@ -142,7 +141,7 @@ class Head {
   int64_t vocab_ = 0;
   std::vector<const uint8_t *> e8_;
   std::vector<const uint16_t *> e8s_, e8b_;
-  std::vector<LmMat> lm_;
+  std::vector<kernels::LinearWeights> lm_;
   std::vector<kernels::DenseWeights> lm8_;  // the int8 rows beside an int4 lm_ (empty: none)
   HeadMode mode_ = HeadMode::int8;
   int tiles_ = kHeadTilesDefault;

@@ -11,8 +11,8 @@
 #include <cstdint>
 #include <vector>
 
-#include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/residual/hc_steer_data.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -131,7 +131,7 @@ class Head {
   std::vector<const bf16 *> embed_;
   std::vector<kernels::HcWeights> mix_;
   std::vector<kernels::DenseWeights> lm_;
-  std::vector<LmMat> lm4_;  // rescore > 0: the int4 copy
+  std::vector<kernels::LinearWeights> lm4_;  // rescore > 0: the int4 copy
   int rescore_ = 0;
 };
 

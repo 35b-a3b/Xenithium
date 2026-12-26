@@ -21,7 +21,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
   v.scratch_bytes += Head::bytes_of(cfg, dims.cards, opt.head_rescore > 0, dims.rows_cap).total();
   v.scratch_bytes += HeadCands::card_bytes(Head::card_vocab(cfg, dims.cards), dims.rows_cap);
   v.scratch_bytes += Mlp::bytes_of(cfg, opt.mlp_columns, card, dims.rows_cap).total();
-  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(opt, dims.cards))
+  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(cfg, opt, dims.cards))
     v.scratch_bytes += Mlp::rows_bytes_of(cfg, opt.mlp_columns, card, opt.prefill_chunk, *rows).total();
   if (loads_mtp(opt)) {
     const MtpBytes mtp = Mtp::bytes_of(cfg, dims.cards, card, mtp_options_of(opt, eight_rows));

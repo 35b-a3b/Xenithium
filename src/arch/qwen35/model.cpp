@@ -195,7 +195,6 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_
 // on the bf16 activations, so nothing of the W4A8 prefill applies (its quantised norms, codes-only inputs and owner's-rows
 // norms all hang on prefill_w4_a8), and gate | up runs unfused (its fp32 rows are allocated at the load).
 ModelOptions dense_trunk_options(ModelOptions o, const Config &cfg) {
-  o.dense_trunk = cfg.w_dense;
   if (cfg.w_dense) {
     o.prefill_w4_a8 = false;
     o.prefill_w4_dequant = false;
@@ -323,11 +322,11 @@ MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows) {
           .prefill_rows = opt.prefill_chunk};  // TP1: the fc's concatenated input rows
 }
 
-std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards) {
+std::optional<MlpRowsSetup> mlp_rows_setup(const Config &cfg, const ModelOptions &opt, int cards) {
   if (opt.prefill_slices) return std::nullopt;
   // h in the cards' stage arenas, the reduce on the mixers' wire (TP2); an adapter's gate / up deltas take the unfused
   // gate | up at every prompt call, so its fp32 rows are allocated at the load
-  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty() || opt.dense_trunk};
+  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty() || cfg.w_dense};
 }
 
 int prefill_a8_max_k(const Config &cfg) { return std::max(cfg.hidden, cfg.inter); }
@@ -990,7 +989,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     }
   }
   pf_ready_peer_targets();
-  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(opt_, C)) {  // h in the cards' stage arenas, the reduce on the mixers' wire
+  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(cfg_, opt_, C)) {  // h in the cards' stage arenas, the reduce on the mixers' wire
     std::vector<bf16 *> h;
     std::vector<const k::PairRowsWire *> w;
     for (auto &cd : cards_) {
@@ -1347,14 +1346,14 @@ void Model::a8_rows_init() {
     for (int l = 0; l < cfg_.layers; ++l) {
       if (std::find(attn_.layers.begin(), attn_.layers.end(), l) != attn_.layers.end()) {
         const k::GqaWeights &w = attn_.w[c][static_cast<size_t>(l)];
-        if (w.dense()) ok = false;
-        else add(w.qkv.w, w.qkv.n, w.qkv.k), add(w.o.w, w.o.n, w.o.k);
+        if (!w.qkv.w4() || !w.o.w4()) ok = false;
+        else add(w.qkv.w4_codes(), w.qkv.n(), w.qkv.k()), add(w.o.w4_codes(), w.o.n(), w.o.k());
       } else if (std::find(gdn_.layers.begin(), gdn_.layers.end(), l) != gdn_.layers.end()) {
         const k::GdnWeights &w = gdn_.w[c][static_cast<size_t>(l)];
         add(w.qkvz4.w, w.qkvz4.n, w.qkvz4.k), add(w.out4.w, w.out4.n, w.out4.k);
       }
       const MlpWeights mw = mlp_->weights(*dense_, static_cast<int>(c), l);
-      add(mw.gate_up.w, mw.gate_up.n, mw.gate_up.k), add(mw.down.w, mw.down.n, mw.down.k);
+      add(mw.gate_up.w4_codes(), mw.gate_up.n(), mw.gate_up.k()), add(mw.down.w4_codes(), mw.down.n(), mw.down.k());
     }
   if (!ok || mats.empty()) return;
   const int reserved_k = decode_a8_max_k(cfg_, opt_.mlp_columns);  // the size the memory plan counts
@@ -1386,14 +1385,14 @@ void Model::lend_layout() {
       };
       if (std::find(attn_.layers.begin(), attn_.layers.end(), l) != attn_.layers.end()) {
         const k::GqaWeights &w = attn_.w[c][static_cast<size_t>(l)];
-        if (!w.dense()) add(w.qkv.w, w.qkv.n, w.qkv.k);
+        add(w.qkv.w4_codes(), w.qkv.n(), w.qkv.k());
       } else if (std::find(gdn_.layers.begin(), gdn_.layers.end(), l) != gdn_.layers.end()) {
         const k::GdnWeights &w = gdn_.w[c][static_cast<size_t>(l)];
         add(w.qkvz4.w, w.qkvz4.n, cfg_.hidden);
       }
       if (mlp_ && !moe_) {
         const MlpWeights mw = mlp_->weights(*dense_, static_cast<int>(c), l);
-        add(mw.gate_up.w, mw.gate_up.n, cfg_.hidden);
+        add(mw.gate_up.w4_codes(), mw.gate_up.n(), cfg_.hidden);
       }
     }
   // the narrow matrices (the mixers' out / o and the MLP's down, n = hidden) after every wide one: they take the oneDNN
@@ -1405,14 +1404,14 @@ void Model::lend_layout() {
       };
       if (std::find(attn_.layers.begin(), attn_.layers.end(), l) != attn_.layers.end()) {
         const k::GqaWeights &w = attn_.w[c][static_cast<size_t>(l)];
-        if (!w.dense()) add(w.o.w, w.o.n, w.o.k);
+        add(w.o.w4_codes(), w.o.n(), w.o.k());
       } else if (std::find(gdn_.layers.begin(), gdn_.layers.end(), l) != gdn_.layers.end()) {
         const k::GdnWeights &w = gdn_.w[c][static_cast<size_t>(l)];
         add(w.out4.w, w.out4.n, w.out4.k);
       }
       if (mlp_ && !moe_) {
         const MlpWeights mw = mlp_->weights(*dense_, static_cast<int>(c), l);
-        add(mw.down.w, mw.down.n, mw.down.k);
+        add(mw.down.w4_codes(), mw.down.n(), mw.down.k());
       }
     }
   for (size_t c = 1; c < C; ++c)
@@ -2940,15 +2939,15 @@ void Model::apply_a8_keep(const std::string &spec) {
     for (int l = l0; l <= l1; ++l)
       for (size_t c = 0; c < C; ++c) {
         if (cfg_.full_attention[l]) {
-          if (qkv) keep.push_back(attn_.w[c][l].qkv.w);
-          if (o) keep.push_back(attn_.w[c][l].o.w);
+          if (qkv) keep.push_back(attn_.w[c][l].qkv.w4_codes());
+          if (o) keep.push_back(attn_.w[c][l].o.w4_codes());
         } else {
           if (qkvz) keep.push_back(gdn_.w[c][l].qkvz4.w);
           if (out) keep.push_back(gdn_.w[c][l].out4.w);
         }
         const MlpWeights mw = mlp_->weights(*dense_, static_cast<int>(c), l);
-        if (gu) keep.push_back(mw.gate_up.w);
-        if (down) keep.push_back(mw.down.w);
+        if (gu) keep.push_back(mw.gate_up.w4_codes());
+        if (down) keep.push_back(mw.down.w4_codes());
       }
   }
   k::w4a16_pf_a8_keep_clear();
@@ -3866,8 +3865,8 @@ bool Model::pf_step(int layers) {
       if (pre_in && full) {
         const k::GqaWeights &w = attn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::gqa_qkv_gemm_rows(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n());
-          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n());
+          k::linear_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n(), w.qkv.n());
+          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n());
           if (prep_early) {
             k::GqaShape as = attn_.shape_of(static_cast<int>(c), l);
             if (pf_.rope_rows) as.rope_rows = cd.pf_rope;
@@ -3922,13 +3921,13 @@ bool Model::pf_step(int layers) {
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
           auto &q = fab_.compute(c);
           const k::GqaWeights &w = attn_.w[c][l];
-          k::gqa_qkv_gemm_rows(q, m, cd.pf_xn, H, w, cd.pf_gqa.y);
+          k::linear_gemm_pf(q, m, cd.pf_xn, H, w.qkv, cd.pf_gqa.y, w.qkv.n());
           k::gqa_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gqa.y);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             k::GqaRowsScratch ss = cd.pf_gqa;
             ss.qkv_ready = true, ss.o_later = true;
-            ss.y += r0 * static_cast<size_t>(w.qkv_n());
+            ss.y += r0 * static_cast<size_t>(w.qkv.n());
             ss.attn += r0 * static_cast<size_t>(ash.o_k());
             k::GqaShape as = ash;
             as.rope_rows = sg.rope ? cd.pf_rope + r0 * static_cast<size_t>(ash.rot) : nullptr;  // (a zero delta: the rope by position)
@@ -3978,7 +3977,7 @@ bool Model::pf_step(int layers) {
           if (lh == 1) {
             const int ci = static_cast<int>(c);
             const k::GqaShape ash = attn_.shape_of(ci, l);
-            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv_n()), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
+            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv.n()), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
             lh_hash(ci, l, "attn.qkv", 1, cd.pf_gqa.y, M * qn * 4, qn * 4);
             lh_hash(ci, l, "attn.q", 0, cd.pf_gqa.q, M * ok * 2, ok * 2);
             lh_hash(ci, l, "attn.o", 0, cd.pf_gqa.attn, M * ok * 2, ok * 2);

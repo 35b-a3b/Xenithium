@@ -38,6 +38,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"  // QsaKv, the page / rope constants, the host references
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -157,20 +158,12 @@ struct GqaWeights {
   // Arch flint: this card's q heads' sink logits (bf16 [hq], device): softmax over the scores and the sink, which
   // attends to nothing (o = sum p v / (sum p + exp(sink - m))). Null: none.
   const gqa_bf16 *sinks = nullptr;
-  W4Mat qkv;  // [q|gate of each head | k | v] of this card's heads x hidden
-  W4Mat o;    // [hidden][hq x 256]: this card's k slice of o_proj
+  LinearWeights qkv;  // [q|gate of each head | k | v] of this card's heads x hidden
+  LinearWeights o;    // [hidden][hq x 256]: this card's k slice of o_proj (its format need not be qkv's)
   const gqa_bf16 *q_norm = nullptr, *k_norm = nullptr;  // [256]
-  // Dense projections of the same layout (the qwen35 MTP drafter's bf16 layer, stored int8 per row or bf16) in
-  // place of qkv / o when valid (dense_gemm in gqa_decode, pf_dense in gqa_kv_rows); the W4 fields then stay empty.
-  DenseWeights qkv_d, o_d;
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gqa_decode, gqa_rows and
   // gqa_rows_o add them; a caller that runs the q|k|v projection itself (sc.qkv_ready) adds them with gqa_lora_qkv.
   const GqaLora *lora = nullptr;
-  bool dense() const { return qkv_d.valid(); }
-  int qkv_n() const { return dense() ? qkv_d.n : qkv.n; }  // the projection's columns = its row stride in the scratch
-  int qkv_k() const { return dense() ? qkv_d.k : qkv.k; }
-  int o_n() const { return dense() ? o_d.n : o.n; }
-  int o_k() const { return dense() ? o_d.k : o.k; }
 };
 
 struct GqaCache {
@@ -436,10 +429,6 @@ sycl::event gqa_prep_rows(sycl::queue &q, const GqaShape &s, int lo, int hi, con
 // of those rows (row stride w.qkv_n()): for a caller that ran the projection itself. Returns the last launch's event
 // (the default event when the layer has none).
 sycl::event gqa_lora_qkv(sycl::queue &q, int m, const gqa_bf16 *x, const GqaWeights &w, float *y);
-// The many-row q|k|v projection alone: y [m][w.qkv_n()] fp32 = x [m][hidden] . Wqkv^T (pf_dense for dense weights,
-// w4a16_gemm_pf for W4), without the layer's deltas (gqa_lora_qkv after it). gqa_rows' own, for a caller that runs the
-// projection itself in row parts (sc.qkv_ready).
-sycl::event gqa_qkv_gemm_rows(sycl::queue &q, int m, const gqa_bf16 *x, int hidden, const GqaWeights &w, float *y);
 // Only the K / V of m consecutive rows (the MTP drafter's prefill pass): the q|k|v projection over the rows
 // (pf_dense for dense weights, w4a16_gemm_pf for W4) and prep (norms, rope, the cache writes of every row; q to sc.q);
 // no attention. Slot 0, positions pos0 + r (pos4: gqa_rows' words). Returns the qkv and prep events.

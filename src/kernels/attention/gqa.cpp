@@ -77,7 +77,7 @@ inline int i4_enc(float v, float inv) {
 template <QsaKv KV>
 sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                  const GqaScratch &sc) {
-  const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv_n(), qn = s.q_n();
+  const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv.n(), qn = s.q_n();
   const int D = s.head_dim, half = s.rot / 2, rot = s.rot, qstride = s.qstride();
   const bool norm = s.qk_norm;
   const float nadd = s.norm_plus1 ? 1.f : 0.f;
@@ -223,7 +223,7 @@ inline float sumsq(esimd::simd<float, D> v) SYCL_ESIMD_FUNCTION {
 template <QsaKv KV, int D>
 sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                    const GqaScratch &sc) {
-  const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv_n(), qn = s.q_n();
+  const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv.n(), qn = s.q_n();
   const int rot = s.rot, qstride = s.qstride();
   const bool norm = s.qk_norm;
   const float nadd = s.norm_plus1 ? 1.f : 0.f;
@@ -829,14 +829,7 @@ static bool gqa_weights_ok(const GqaShape &s, const GqaWeights &w) {
   // plain norms, rot 128 or 0, window, sinks), Muse (128, separate gate, weightless norms + query scale, rot 128 / 0)
   if (s.head_dim != kD && (s.head_dim != 128 || (s.gate && !s.muse) || (s.qk_norm && s.norm_plus1) || (s.rot != 128 && s.rot != 0))) return false;
   if (s.window < 0 || (s.window > 0 && gqa_win_splits(s.window) > kGqaWinSplits)) return false;  // a group's tiles fit the splits
-  if (w.dense())
-    return w.o_d.valid() && w.qkv_d.n >= s.qkv_n() && w.qkv_d.k == s.hidden && w.o_d.n == s.hidden && w.o_d.k == s.o_k();
-  return w.qkv.valid() && w.o.valid() && w.qkv.n >= s.qkv_n() && w.qkv.k == s.hidden && w.o.n == s.hidden && w.o.k == s.o_k();
-}
-
-sycl::event gqa_qkv_gemm_rows(sycl::queue &q, int m, const bf16 *x, int hidden, const GqaWeights &w, float *y) {
-  if (w.dense()) return pf_dense(q, m, w.qkv_d, x, hidden, PfOut{y, nullptr, w.qkv_d.n});
-  return w4a16_gemm_pf(q, m, x, hidden, w.qkv.w, w.qkv.scales, y, w.qkv.n, w.qkv.n, w.qkv.k);
+  return w.qkv.valid() && w.o.valid() && w.qkv.n() >= s.qkv_n() && w.qkv.k() == s.hidden && w.o.n() == s.hidden && w.o.k() == s.o_k();
 }
 
 GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
@@ -846,7 +839,7 @@ GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, c
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_kv_rows: the rows run past the cache");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_kv_rows: int8 KV needs scale pools");
   GqaEvents e;
-  e.qkv = gqa_qkv_gemm_rows(q, m, x, s.hidden, w, sc.y);
+  e.qkv = linear_gemm_pf(q, m, x, s.hidden, w.qkv, sc.y, w.qkv.n());
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);
   e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, GqaScratch{sc.y, sc.q, sc.part, sc.attn, sc.partial});
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);
@@ -999,7 +992,7 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GqaWeights 
   if (!w.lora) return e;
   if (!w.lora->scratch) throw std::invalid_argument("gqa_lora_qkv: the layer's deltas carry no scratch");
   for (const LoraModule *lm : {&w.lora->q, &w.lora->k, &w.lora->v})  // one input, three sections of the projection's row
-    if (lm->present()) e = lora_apply(q, m, x, *lm, y, w.qkv_n(), *w.lora->scratch);
+    if (lm->present()) e = lora_apply(q, m, x, *lm, y, w.qkv.n(), *w.lora->scratch);
   return e;
 }
 
@@ -1054,7 +1047,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   // tile slot (gqa_win_splits)
   const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
   GqaEvents e;
-  e.qkv = w.dense() ? dense_gemm(q, rows, x, w.qkv_d, sc.y, qkv_ks) : w4a16_gemm_rows(q, rows, x, w.qkv.w, w.qkv.scales, sc.y, w.qkv.n, w.qkv.k, qkv_ks);
+  e.qkv = linear_gemm(q, rows, x, w.qkv, sc.y, qkv_ks);
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, rows, x, w, sc.y);  // before the norms / rope
   e.prep = prep_kv(q, s, rows, w, c, rope, sw, sc, true);
   if (step.kv_only) return e;
@@ -1078,7 +1071,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
                      s.gate && s.window == 0 && step.attn_rows == 0 && (step.stride == 0 || step.stride >= kSegRec) &&
                      ((rows >= kDfaChainRows && step.pos_bound >= kDfaChainPos) || (rows >= kDfaShortChainRows && step.pos_bound >= kDfaShortChainPos));
     if (dfa) {  // the fa body, gate fused (no merge)
-      e.attn = gqa_attn_fa_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv_n(), sc.q, sc.attn, s.dec_exact() || s.dec_p_lo, s.dec_qk == 1 ? 1 : 0, step.tree);
+      e.attn = gqa_attn_fa_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv.n(), sc.q, sc.attn, s.dec_exact() || s.dec_p_lo, s.dec_qk == 1 ? 1 : 0, step.tree);
       e.merge = e.attn;
       goto dec_o;
     }
@@ -1088,10 +1081,10 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     else if (gg.grf == 128) e.attn = attn_seg128(q, s, rows, c, sw, sc, ns, gg.rows, gg.pf);
     else e.attn = gqa_attn_seg_xl(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, sc.part, ns, gg.rows, gg.pf, step.tree);
   }
-  e.merge = trained ? merge_d<256, true, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts)
-                    : merge(q, s, rows, w.qkv_n(), sw, sc, sel ? sc.sel_n : nullptr);
+  e.merge = trained ? merge_d<256, true, true, true>(q, s, rows, w.qkv.n(), sw, sc, step.trained_qsa.counts)
+                    : merge(q, s, rows, w.qkv.n(), sw, sc, sel ? sc.sel_n : nullptr);
 dec_o:
-  e.o = w.dense() ? dense_gemm(q, rows, sc.attn, w.o_d, sc.partial, o_ks) : w4a16_gemm_rows(q, rows, sc.attn, w.o.w, w.o.scales, sc.partial, w.o.n, w.o.k, o_ks);
+  e.o = linear_gemm(q, rows, sc.attn, w.o, sc.partial, o_ks);
   if (w.lora && w.lora->o.present()) e.o = lora_apply(q, rows, sc.attn, w.lora->o, sc.partial, s.hidden, *w.lora->scratch);  // before the sum
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
@@ -1343,10 +1336,10 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
-  const int ldy = w.qkv_n(), hq = s.hq(), ok = s.o_k();
+  const int ldy = w.qkv.n(), hq = s.hq(), ok = s.o_k();
   GqaEvents e;
   if (!sc.qkv_ready) {
-    e.qkv = gqa_qkv_gemm_rows(q, m, x, s.hidden, w, sc.y);
+    e.qkv = linear_gemm_pf(q, m, x, s.hidden, w.qkv, sc.y, w.qkv.n());
     if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);  // before the norms / rope
   }
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
@@ -1405,7 +1398,7 @@ sycl::event gqa_prep_rows(sycl::queue &q, const GqaShape &s, int lo, int hi, con
   const size_t r0 = static_cast<size_t>(lo);
   GqaShape sh = s;
   if (s.rope_rows) sh.rope_rows = s.rope_rows + r0 * s.rot;
-  return prep_kv(q, sh, hi - lo, w, c, rope, SegW{pos4 + lo / 4, 0, 0}, GqaScratch{sc.y + r0 * w.qkv_n(), sc.q + r0 * s.hq() * s.head_dim, sc.part, sc.attn, sc.partial});
+  return prep_kv(q, sh, hi - lo, w, c, rope, SegW{pos4 + lo / 4, 0, 0}, GqaScratch{sc.y + r0 * w.qkv.n(), sc.q + r0 * s.hq() * s.head_dim, sc.part, sc.attn, sc.partial});
 }
 
 GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
@@ -1423,10 +1416,7 @@ GqaEvents rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, 
   const bool o_lora = w.lora && w.lora->o.present();
   auto o_gemm = [&](int lo, int rows) {
     if (attend) attend(lo, lo + rows);
-    if (w.dense())  // (a dense layer's o: the same row parts, on the dense many-row GEMM)
-      return pf_dense(q, rows, w.o_d, sc.attn + static_cast<size_t>(lo) * ok, ok, PfOut{sc.partial + static_cast<size_t>(lo) * s.hidden, nullptr, s.hidden});
-    return w4a16_gemm_pf(q, rows, sc.attn + static_cast<size_t>(lo) * ok, ok, w.o.w, w.o.scales, sc.partial + static_cast<size_t>(lo) * s.hidden, s.hidden,
-                         w.o.n, w.o.k);
+    return linear_gemm_pf(q, rows, sc.attn + static_cast<size_t>(lo) * ok, ok, w.o, sc.partial + static_cast<size_t>(lo) * s.hidden, s.hidden);
   };
   if (wire && wire->split && wire->send && !o_lora) {  // the other cards' rows first, their copies beside the own rows (a LoRA o: the plain sum)
     const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);

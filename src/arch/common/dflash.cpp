@@ -294,13 +294,13 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
         ly.aproj = at(P + "attention_conv.kernel_projection.weight").dense();
         ly.mproj = at(P + "mlp_conv.kernel_projection.weight").dense();
       }
-      ly.q = lm_mat(at(P + "self_attn.q_proj.weight"));
+      ly.q = at(P + "self_attn.q_proj.weight").linear();
       ly.kv = at(P + "self_attn.k_proj.weight").dense();
-      ly.o = lm_mat(at(P + "self_attn.o_proj.weight"));
-      ly.gate_up = lm_mat(at(P + "mlp.gate_proj.weight"));
-      ly.down = lm_mat(at(P + "mlp.down_proj.weight"));
-      if (ly.q.n != hq_ * D || ly.q.k != H || ly.kv.n != kvn || ly.kv.k != H || ly.o.n != H || ly.o.k != hq_ * D || ly.aproj.n != proj_n ||
-          ly.mproj.n != proj_n || ly.gate_up.n != 2 * ipc_ || ly.down.n != H || ly.down.k != ipc_)
+      ly.o = at(P + "self_attn.o_proj.weight").linear();
+      ly.gate_up = at(P + "mlp.gate_proj.weight").linear();
+      ly.down = at(P + "mlp.down_proj.weight").linear();
+      if (ly.q.n() != hq_ * D || ly.q.k() != H || ly.kv.n != kvn || ly.kv.k != H || ly.o.n() != H || ly.o.k() != hq_ * D || ly.aproj.n != proj_n ||
+          ly.mproj.n != proj_n || ly.gate_up.n() != 2 * ipc_ || ly.down.n() != H || ly.down.k() != ipc_)
         throw std::runtime_error("dflash: unexpected layer slice shapes (layer " + std::to_string(l) + ")");
       const size_t rb = NS * static_cast<size_t>(ring_) * hkv_ * D * 2;
       ly.ring.k = static_cast<bf16 *>(dev(rb));
@@ -312,10 +312,10 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.layers.push_back(ly);
     }
     if (sub_k_ > 0) {
-      head_w_.push_back(lm_mat(head_store_->at(c, "lm_head.weight")));
-      if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("dflash: draft head slice shape");
+      head_w_.push_back(head_store_->at(c, "lm_head.weight").linear());
+      if (head_w_.back().n() != head_n_ || head_w_.back().k() != H) throw std::runtime_error("dflash: draft head slice shape");
     }
-    const int vpc = sub_k_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n;
+    const int vpc = sub_k_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n();
     cd.feat_step = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_save = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_pf = static_cast<bf16 *>(dev(static_cast<size_t>(opt.prefill_rows) * fcols_ * 2));
@@ -787,11 +787,11 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   const k::DfRope rope{nullptr, nullptr, static_cast<int>(cap_)};
   // gate | up + swiglu: the dense GEMM and the swiglu launch, or (int4 matrices) the W4 GEMM with swiglu in its epilogue
   auto gate_up = [&](sycl::queue &q, int rows, const bf16 *x, const Layer &ly, Card &cd) {
-    if (ly.gate_up.is_w4()) {
-      k::w4a16_gemm_rows_swiglu(q, rows, x, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu, cd.h, ipc_, H);
+    if (const k::W4Mat *gu4 = ly.gate_up.w4()) {
+      k::w4a16_gemm_rows_swiglu(q, rows, x, gu4->w, gu4->scales, cd.silu, cd.h, ipc_, H);
       return;
     }
-    k::dense_gemm(q, rows, x, ly.gate_up.d, cd.gu);
+    k::linear_gemm(q, rows, x, ly.gate_up, cd.gu);
     k::swiglu(q, rows, ipc_, cd.gu, cd.h);
   };
   // Stage-major: each stage is submitted for both cards before the next (a card's sum never waits on the peer's host
@@ -813,7 +813,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       const float beps = static_cast<float>(cfg_.bridge_eps);
       each(2, [&](Card &cd, const Layer &ly, sycl::queue &q) { k::rms_norm_plain(q, rb, H, cd.res, nullptr, ly.in_ln, eps, cd.xn); });
       each(3, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.xn, ly.q, cd.yq);
+        k::linear_gemm(q, rb, cd.xn, ly.q, cd.yq);
         k::dense_gemm(q, rb, cd.xn, ly.kv, cd.ykv_b);
       });
       each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
@@ -821,7 +821,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
         k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, true);
       });
       each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.attn, ly.o, cd.part);
+        k::linear_gemm(q, rb, cd.attn, ly.o, cd.part);
         reduce(cd, q, rb, pa, &Card::mix);
       });
       each(6, [&](Card &cd, const Layer &ly, sycl::queue &q) { k::rms_norm_plain(q, rb, H, cd.res, cd.mix, ly.post_ln, eps, cd.xn); });
@@ -829,7 +829,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
         gate_up(q, rb, cd.xn, ly, cd);
       });
       each(8, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.h, ly.down, cd.part);
+        k::linear_gemm(q, rb, cd.h, ly.down, cd.part);
         reduce(cd, q, rb, pm, &Card::mlp);
         // the bridge: raw = res + mlp -> codes -> the predecessor message -> res = raw + rms delta (rows past the anchor)
         k::ds_bridge_in(q, rb, H, cd.res, cd.mlp, beps, cd.brms, cd.xc);
@@ -849,7 +849,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.xn, cd.dyn, pn, 0, ly.abase, cd.xc);
     });
     each(3, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.xc, ly.q, cd.yq);
+      k::linear_gemm(q, rb, cd.xc, ly.q, cd.yq);
       k::dense_gemm(q, rb, cd.xc, ly.kv, cd.ykv_b);
     });
     each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
@@ -857,7 +857,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, cfg_.causal);
     });
     each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.attn, ly.o, cd.part);
+      k::linear_gemm(q, rb, cd.attn, ly.o, cd.part);
       reduce(cd, q, rb, pa, &Card::mix);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.abase + 2 * H, cd.xc);
     });
@@ -871,7 +871,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       gate_up(q, rb, cd.xc, ly, cd);
     });
     each(8, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.h, ly.down, cd.part);
+      k::linear_gemm(q, rb, cd.h, ly.down, cd.part);
       reduce(cd, q, rb, pm, &Card::mix);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.mbase + 2 * H, cd.mlp);
     });
@@ -881,9 +881,9 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       Card &cd = cards_[c];
       auto &q = fab_.compute(c);
       k::rms_norm_plain(q, rb, H, cd.res, cfg_.kind == DFlashConfig::Kind::dspine ? nullptr : cd.mlp, cd.fnorm, eps, cd.hout);
-      const LmMat &hw = head_w_.empty() ? tgt_.lm[c] : head_w_[c];
-      lm_gemm(q, rb, cd.hout, hw, cd.logits);
-      k::df_topk(q, cd.logits, hw.n, rb, hw.n, static_cast<int>(c) * hw.n, cd.topk_scratch, C > 1 ? &cd.tw : nullptr, cd.keys);
+      const k::LinearWeights &hw = head_w_.empty() ? tgt_.lm[c] : head_w_[c];
+      k::linear_gemm(q, rb, cd.hout, hw, cd.logits);
+      k::df_topk(q, cd.logits, hw.n(), rb, hw.n(), static_cast<int>(c) * hw.n(), cd.topk_scratch, C > 1 ? &cd.tw : nullptr, cd.keys);
     }
     // card 0 selects only after both cards' merges are queued: a device-to-host copy can block the submitting thread
     // until its queue drains, and card 0's merge waits on card 1's list (a 1 s mailbox timeout per pass)

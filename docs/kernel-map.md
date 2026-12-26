@@ -156,7 +156,7 @@ A 1-row step commits its state, so no replay is needed.
 - **DFlash 2:** `df_conv` → q / kv GEMMs → `df_prep` → `df_attn` → o → MLP.
 - **DSpine:** causal `df_attn`, then the bridge (`ds_bridge_in` → `ds_codes` → `ds_message` → `ds_bridge_out`).
 
-**Head and selection.** The head is `lm_gemm` (int4 or int8), then `df_topk`. Selection runs `df_tree` / `df_select` for DFlash 2, or `ds_tree` / `ds_select` for DSpine.
+**Head and selection.** The head is `linear_gemm` (int4 or int8), then `df_topk`. Selection runs `df_tree` / `df_select` for DFlash 2, or `ds_tree` / `ds_select` for DSpine.
 
 **Tree or chain** (`dflash.cpp:803-809`):
 

@@ -113,6 +113,12 @@ W4Weights DeviceTensor::w4() const {
   return w;
 }
 
+kernels::LinearWeights DeviceTensor::linear() const {
+  if (store != DenseSpec::Store::w4) return dense();
+  const W4Weights m = w4();
+  return kernels::W4Mat{m.w, m.scales, m.n, m.k};
+}
+
 kernels::DenseWeights DeviceTensor::dense() const {
   kernels::DenseWeights w;
   if (store == DenseSpec::Store::raw) throw std::runtime_error("dense(): raw tensor");

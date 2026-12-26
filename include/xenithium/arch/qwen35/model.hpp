@@ -158,13 +158,10 @@ struct ModelOptions {
   // card: the other lanes' split sum buffers)
   bool prefill_lanes = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
-  // The trunk Linears are dense matrices (Config::w_dense: int8 per row / bf16 on the cards, the dense GEMMs). Not a
-  // caller's switch: arch_options sets it from the checkpoint's Config, with the W4-only paths off.
-  bool dense_trunk = false;
   // A dense int8 trunk's prompt GEMMs of this many rows or more per card on oneDNN's matmul (W8A16: bf16 activations,
   // the int8 codes widened exactly, fp32 sums in oneDNN's order - a numerics setting, as the W4A8 library route is);
   // 0 = the engine's bodies. The server sets it from --prefill-gemm onednn / onednn-all and --prefill-gemm-rows; read
-  // only with dense_trunk. Its repack slots are reserved at the load (dense_trunk_onednn_bytes).
+  // only with Config::w_dense. Its repack slots are reserved at the load (dense_trunk_onednn_bytes).
   int dense_trunk_onednn = 0;
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
@@ -385,7 +382,7 @@ namespace trained_qsa { class Device; }
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint, bool muse);
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
 // The same for the checkpoint's Config: its arch's options, and for a dense trunk (Config::w_dense) the W4-only paths
-// off (W4A8 prefill and its codes-only norms; ModelOptions::dense_trunk set).
+// off (W4A8 prefill and its codes-only norms).
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, const Config &cfg);
 // The dense-trunk part alone, over options a caller already ran through arch_options (a no-op for every other trunk).
 [[nodiscard]] ModelOptions dense_trunk_options(ModelOptions opt, const Config &cfg);
@@ -398,7 +395,7 @@ namespace trained_qsa { class Device; }
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);
 [[nodiscard]] MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows);
 // What Mlp::reserve_rows takes from the model at the load (none: the prefill slices run the decode MLP).
-[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards);
+[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const Config &cfg, const ModelOptions &opt, int cards);
 // The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
 // the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
 // affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes

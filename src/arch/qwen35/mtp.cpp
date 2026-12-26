@@ -130,18 +130,18 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
     cd.down = at(L + "mlp.down_proj.weight").dense();
     const k::GqaShape s = attn_shape_of(cfg, C, c, opt.kv);
     shape_.push_back(s);
-    cd.attn.qkv_d = at(L + "self_attn.q_proj.weight").dense();
-    cd.attn.o_d = at(L + "self_attn.o_proj.weight").dense();
+    cd.attn.qkv = at(L + "self_attn.q_proj.weight").dense();
+    cd.attn.o = at(L + "self_attn.o_proj.weight").dense();
     cd.attn.q_norm = vec(L + "self_attn.q_norm.weight");
     cd.attn.k_norm = vec(L + "self_attn.k_norm.weight");
     if (cd.fc.n != H || cd.fc.k != 2 * H / C || cd.gate_up.n != 2 * ipc_ || cd.gate_up.k != H || cd.down.n != H || cd.down.k != ipc_ ||
-        cd.attn.qkv_d.n != s.qkv_n() || cd.attn.qkv_d.k != H || cd.attn.o_d.n != H || cd.attn.o_d.k != s.o_k())
+        cd.attn.qkv.n() != s.qkv_n() || cd.attn.qkv.k() != H || cd.attn.o.n() != H || cd.attn.o.k() != s.o_k())
       throw std::runtime_error("qwen35 mtp: unexpected drafter slice shapes");
     cd.rope = rope[static_cast<size_t>(c)];
     if (sub_k_ > 0) {
-      head_w_.push_back(lm_mat(at(kMtpHeadKey)));
+      head_w_.push_back(at(kMtpHeadKey).linear());
       head_n_ = (sub_k_ + 128) / C;
-      if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("qwen35 mtp: draft head slice shape");
+      if (head_w_.back().n() != head_n_ || head_w_.back().k() != H) throw std::runtime_error("qwen35 mtp: draft head slice shape");
     }
     auto dev = [&](size_t b) {
       b = card_alloc_bytes(b);
@@ -375,7 +375,7 @@ void Mtp::pass(Head &head, int rows, const std::vector<const bf16 *> &h, const s
   }
   // the draft vocabulary: its own rows, the pick over them (virtual indices), then virtual -> token id
   const int n = head_n_, kk = sub_k_, s0 = sub_s0_;
-  for (size_t c = 0; c < C; ++c) lm_gemm(fab_.compute(c), rows, x[c], head_w_[c], lg[c]);
+  for (size_t c = 0; c < C; ++c) kernels::linear_gemm(fab_.compute(c), rows, x[c], head_w_[c], lg[c]);
   for (size_t c = 0; c < C; ++c) {
     auto &q = fab_.compute(c);
     noisy(c, q, lg[c], n, kk, s0);

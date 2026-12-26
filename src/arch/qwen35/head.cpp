@@ -81,10 +81,10 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
       embed_.push_back(reinterpret_cast<const bf16 *>(get(P + "embed_tokens.weight").ptr));
     }
     norm_.push_back(reinterpret_cast<const bf16 *>(get(P + "norm.weight").ptr));
-    lm_.push_back(lm_mat(get("lm_head.weight")));
-    if (lm_.back().n != vpc_ || lm_.back().k != hidden_) throw std::runtime_error("qwen35 head: unexpected lm_head slice shape");
+    lm_.push_back(get("lm_head.weight").linear());
+    if (lm_.back().n() != vpc_ || lm_.back().k() != hidden_) throw std::runtime_error("qwen35 head: unexpected lm_head slice shape");
     if (int8_copy) {  // the int8 rows beside the int4 head (the two-stage head's rescore)
-      if (!lm_.back().is_w4()) throw std::runtime_error("qwen35 head: an int8 copy beside an int8 head");
+      if (!lm_.back().w4()) throw std::runtime_error("qwen35 head: an int8 copy beside an int8 head");
       lm8_.push_back(get(kHeadI8Key).dense());
       if (lm8_.back().kind != kernels::DenseKind::i8 || lm8_.back().n != vpc_ || lm8_.back().k != hidden_)
         throw std::runtime_error("qwen35 head: unexpected int8 lm_head copy");
@@ -108,7 +108,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
       k.wire.error = static_cast<uint32_t *>(dev(*bytes.wire_error));
     }
   }
-  mode_ = lm_[0].is_w4() ? (lm8_.empty() ? HeadMode::int4 : HeadMode::rescore) : HeadMode::int8;
+  mode_ = lm_[0].w4() ? (lm8_.empty() ? HeadMode::int4 : HeadMode::rescore) : HeadMode::int8;
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
   // Dead rows of the GEMM input must hold finite values: zero them once.
@@ -175,7 +175,7 @@ void Head::final_norm(int rows, const std::vector<const bf16 *> &add) {
 }
 
 bool Head::can(HeadMode m) const {
-  const bool w4 = lm_[0].is_w4();
+  const bool w4 = lm_[0].w4() != nullptr;
   return m == HeadMode::int8 ? !w4 || !lm8_.empty() : m == HeadMode::int4 ? w4 : w4 && !lm8_.empty();
 }
 
@@ -190,7 +190,7 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
   auto &q = fab_.compute(c);
   Events &e = ev_[c];
   if (mode_ == HeadMode::int8 && !lm8_.empty()) e.lm = kernels::dense_gemm(q, rows, x, lm8_[c], logits);
-  else e.lm = lm_gemm(q, rows, x, lm_[c], logits);
+  else e.lm = kernels::linear_gemm(q, rows, x, lm_[c], logits);
   e.selmax = e.sel = e.rescore = e.lm;
   if (mode_ == HeadMode::rescore) {
     Card &k = cards_[c];

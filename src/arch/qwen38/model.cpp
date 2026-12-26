@@ -809,11 +809,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < nc_; ++c) {
-      arch::LmMat lm;
-      lm.d = head_->lm_weights(c);
-      lm.n = lm.d.n, lm.k = lm.d.k;
       tg.embed.push_back(head_->embed_table(c));
-      tg.lm.push_back(lm);
+      tg.lm.push_back(head_->lm_weights(c));
     }
     dflash_ = std::make_unique<arch::DFlash>(fab, opt.dflash_dir, dir, tg, cap_, dop);
     // a feature of target layer t is captured after the attention mixer of layer t + 1 - shift (the mixer combines the

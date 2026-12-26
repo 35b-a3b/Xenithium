@@ -17,6 +17,7 @@
 #include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -35,17 +36,9 @@ struct MlpLora {
 };
 
 struct MlpWeights {
-  load::W4Weights gate_up;  // [2 ipc][H]
-  load::W4Weights down;     // [H][ipc]
-  // Dense matrices of the same layout (Config::w_dense: a BF16 source's Linears, int8 per row or bf16 on the card) in
-  // place of gate_up / down when valid: dense_gemm in run, pf_dense in the many-row calls; the W4 fields then stay
-  // empty. gate | up then always takes the fp32 gate | up -> swiglu path (the fused epilogue is the W4 GEMM's).
-  kernels::DenseWeights gate_up_d, down_d;
-  bool dense() const { return gate_up_d.valid(); }
-  int gate_up_n() const { return dense() ? gate_up_d.n : gate_up.n; }
-  int gate_up_k() const { return dense() ? gate_up_d.k : gate_up.k; }
-  int down_n() const { return dense() ? down_d.n : down.n; }
-  int down_k() const { return dense() ? down_d.k : down.k; }
+  // Only W4 has the fused gate | up -> swiglu epilogue; another format takes the fp32 gate | up, then swiglu.
+  kernels::LinearWeights gate_up;  // [2 ipc][H]
+  kernels::LinearWeights down;     // [H][ipc]
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gate / up deltas take the
   // gate | up -> swiglu path: the fused epilogue has no fp32 gate | up to add to.
   const MlpLora *lora = nullptr;

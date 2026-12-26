@@ -217,7 +217,11 @@ int cmd_mlp35_split(const std::string &model, const std::string &layers_arg, int
     // The control's weights: card 1's down is the first table[1].len columns of the EQUAL split's slice (columns from
     // the equal offset on), where the table puts later columns; every shape still fits.
     std::vector<q35::MlpWeights> w_miscut = w;
-    if (control) w_miscut[1].down = w_even[1].down, w_miscut[1].down.k = table[1].len;
+    if (control) {
+      k::W4Mat cut = *w_even[1].down.w4();
+      cut.k = table[1].len;
+      w_miscut[1].down = cut;
+    }
 
     // ---- decode ----
     const std::vector<uint16_t> ref = unsplit_reference(ck, uneven.plan, L, cfg, rows, xf);
@@ -301,8 +305,8 @@ int cmd_mlp35_split(const std::string &model, const std::string &layers_arg, int
         for (int c = 0; c < kCards; ++c) {
           const int ipc = load.mlp.ipc(c);
           h[static_cast<size_t>(c)] = static_cast<bf16 *>(fab.alloc(static_cast<size_t>(c), static_cast<size_t>(rows_max) * ipc * 2));
-          k::w4a16_gemm_pf_swiglu(fab.compute(static_cast<size_t>(c)), rows_max, x[static_cast<size_t>(c)], H, weights[static_cast<size_t>(c)].gate_up.w,
-                                  weights[static_cast<size_t>(c)].gate_up.scales, h[static_cast<size_t>(c)], ipc, ipc, H);
+          k::w4a16_gemm_pf_swiglu(fab.compute(static_cast<size_t>(c)), rows_max, x[static_cast<size_t>(c)], H, weights[static_cast<size_t>(c)].gate_up.w4()->w,
+                                  weights[static_cast<size_t>(c)].gate_up.w4()->scales, h[static_cast<size_t>(c)], ipc, ipc, H);
         }
         for (int c = 0; c < kCards; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
         const bf16 *card_h[kCards] = {h[0], h[1]};

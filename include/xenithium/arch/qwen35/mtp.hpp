@@ -215,7 +215,7 @@ class Mtp {
   int cat_rows_ = 0;
   void concat(sycl::queue &q, int rows, const bf16 *e, const bf16 *hn);
   // the draft vocabulary (MtpOptions::vocab): its lm_head rows per card, virtual index -> token id = v < sub_k_ ? v : v - sub_k_ + sub_s0_
-  std::vector<LmMat> head_w_;
+  std::vector<kernels::LinearWeights> head_w_;
   int head_n_ = 0, sub_k_ = 0, sub_s0_ = 0;
 
  public:

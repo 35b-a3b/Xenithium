@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/model/arch.hpp"
@@ -48,6 +49,7 @@ struct DeviceTensor {
   size_t bytes = 0;  // payload incl. scales
   kernels::DenseWeights dense() const;  // for i8 / bf16 matrices
   W4Weights w4() const;  // for w4 matrices
+  kernels::LinearWeights linear() const;  // either of the two, in the format this tensor is stored in
 };
 
 struct DenseStoreStats {

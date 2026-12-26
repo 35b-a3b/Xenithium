@@ -42,8 +42,8 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
-#include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/linear.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/load/dense_store.hpp"
@@ -97,7 +97,7 @@ struct DFlashTarget {
   int64_t vocab = 0;
   std::vector<int64_t> eos;
   std::vector<const sycl::ext::oneapi::bfloat16 *> embed;
-  std::vector<LmMat> lm;
+  std::vector<kernels::LinearWeights> lm;
   // A target whose embedding is not a bf16 table (arch flint's 8-bit affine one) hands its own gather instead: (queue,
   // card, ids (pinned host), rows, out bf16 [rows][hidden]); submits only (recorded into the pass graphs). Set = embed
   // unused.
@@ -324,7 +324,7 @@ class DFlash {
   struct Layer {
     const bf16 *in_ln = nullptr, *post_ln = nullptr, *qn = nullptr, *kn = nullptr, *abase = nullptr, *mbase = nullptr;
     kernels::DenseWeights kv, aproj, mproj;
-    LmMat q, o, gate_up, down;  // int8 / bf16 dense tiles, or int4 (DFlashOptions::dense_bytes 4)
+    kernels::LinearWeights q, o, gate_up, down;  // int8 / bf16 dense tiles, or int4 (DFlashOptions::dense_bytes 4)
     kernels::DenseWeights bread, bwrite;  // DSpine: the bridge's read R_l [code][hidden] and write W_l [hidden][rank] (bf16)
     kernels::DfRing ring;
   };
@@ -392,7 +392,7 @@ class DFlash {
   int rows_ = kRows;  // DFlashOptions::rows
   bool wire_bf16_ = false;  // set_wire_bf16
   int32_t *host_ = nullptr;  // pinned: block ids [kRows], records [kMaxSegs][kSegRec], anchors [kMaxSegs], drafts [kMaxSegs][kRows]
-  std::vector<LmMat> head_w_;  // the draft vocabulary's lm_head rows per card (empty: the target's lm_head)
+  std::vector<kernels::LinearWeights> head_w_;  // the draft vocabulary's lm_head rows per card (empty: the target's lm_head)
   int head_n_ = 0, sub_k_ = 0, sub_s0_ = 0;
   std::vector<kernels::DraftNoiseRec> noise_;  // per slot (set_noise)
   double ms_ = 0;

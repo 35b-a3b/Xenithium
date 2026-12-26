@@ -98,6 +98,8 @@ xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batc
 xenithium_test(gqa-muse-select GPU TIMEOUT 600 LIBS xenithium_kernels)  # page-selected prefill at 16 q heads per kv head: bounds, sets, recent window, every page == dense
 xenithium_test(muse-page-select GPU LIBS xenithium_kernels)  # opens no device (SYCL headers only): that prefill's page budget at every depth, its setting's text, the page sets' bytes
 set_tests_properties(muse-page-select PROPERTIES LABELS host)
+xenithium_test(linear GPU LIBS xenithium_arch)  # opens no device (SYCL headers only): one Linear's weights in one format, W4, int8 or bf16 from the store, never two
+set_tests_properties(linear PROPERTIES LABELS host)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
