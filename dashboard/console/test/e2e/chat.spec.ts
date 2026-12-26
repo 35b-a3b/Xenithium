@@ -21,6 +21,16 @@ test('answers, and the footer shows speed, cache and cost', async ({ page }) => 
   await expect(answer).toContainText('2.4 tokens per step', { timeout: 5000 });
 });
 
+test('typesets the LaTeX of an answer and leaves money as text', async ({ page }) => {
+  await go(page, '#/chat');
+  await ask(page, 'Show me Euler and a sum');
+  const answer = page.locator('article');
+  // Both formulas come back as KaTeX: the inline one in the sentence, the sum as a display block.
+  await expect(answer.locator('.katex')).toHaveCount(2, { timeout: 5000 });
+  await expect(answer.locator('.mathblock .katex-display')).toBeVisible();
+  await expect(answer).toContainText('$5 and $6 stay money');
+});
+
 test('the footer prices an answer at the token prices when they are in use', async ({ page, request }) => {
   const tariff = (await (await request.get('/api/power/tariff')).json()) as Record<string, unknown>;
   await request.put('/api/power/tariff', {

@@ -173,34 +173,79 @@ export function blocks(text: string): Block[] {
   return out;
 }
 
-/** Inline code and bold, as runs of plain text. `start` is where the run's text begins in the given text. */
-export function inline(text: string): { text: string; style: 'plain' | 'code' | 'bold'; start: number }[] {
-  const out: { text: string; style: 'plain' | 'code' | 'bold'; start: number }[] = [];
-  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+/** One run's style; `math` carries LaTeX for KaTeX (lib/logic/math.ts). */
+export type InlineStyle = 'plain' | 'code' | 'bold' | 'math';
+
+/**
+ * Inline code, bold and LaTeX, as runs of plain text. `start` is where the run's text begins in the given text.
+ * A single `$` pair only counts as math when it does not read as money: a `$`-body that starts with a digit, a
+ * decimal point or whitespace is left as text and the scan continues after it. Leftmost match wins, so a code span
+ * keeps any `$` inside it, and `$$` is tried before `$` at the same spot. Markup is never executed, only styled.
+ */
+export function inline(
+  text: string,
+  allowMath = true,
+): { text: string; style: InlineStyle; start: number }[] {
+  const out: { text: string; style: InlineStyle; start: number }[] = [];
+  const re =
+    /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\$\$([^$]+)\$\$|\\\[([\s\S]+?)\\\]|\\\(([^\n]+?)\\\)|\$([^$\n]+)\$/g;
   let at = 0;
+  // Neighbouring plain pieces of text join up: a rejected $ pair leaves no seams in the run list.
+  const pushPlain = (text: string, start: number) => {
+    const last = out[out.length - 1];
+    if (last && last.style === 'plain' && last.start + last.text.length === start) last.text += text;
+    else out.push({ text, style: 'plain', start });
+  };
   for (let m = re.exec(text); m; m = re.exec(text)) {
-    if (m.index > at) out.push({ text: text.slice(at, m.index), style: 'plain', start: at });
-    out.push(
-      m[1] !== undefined
-        ? { text: m[1], style: 'code', start: m.index + 1 }
-        : { text: m[2] ?? '', style: 'bold', start: m.index + 2 },
-    );
+    if (m.index > at) pushPlain(text.slice(at, m.index), at);
+    const code = m[1] !== undefined ? m[1] : undefined;
+    const bold = m[2] !== undefined ? m[2] : undefined;
+    // The `$` form keeps its delimiters when the body reads as money, so the text of the answer is unchanged.
+    const dollar = m[6] !== undefined;
+    const body = m[3] ?? m[4] ?? m[5] ?? m[6];
+    const math =
+      body !== undefined && allowMath && body.trim() !== '' && (!dollar || !/^[\d.\s]/.test(body))
+        ? body
+        : undefined;
+    if (code !== undefined) out.push({ text: code, style: 'code', start: m.index + 1 });
+    else if (bold !== undefined) out.push({ text: bold, style: 'bold', start: m.index + 2 });
+    else if (math !== undefined)
+      out.push({ text: math, style: 'math', start: m.index + (dollar ? 1 : m[3] !== undefined ? 2 : 2) });
+    else pushPlain(m[0], m.index);
     at = m.index + m[0].length;
   }
-  if (at < text.length) out.push({ text: text.slice(at), style: 'plain', start: at });
+  if (at < text.length) pushPlain(text.slice(at), at);
   return out;
+}
+
+/** The LaTeX when a whole block is one display formula ($$...$$ or \[...\]), trimmed; null otherwise. The inner
+ *  text may not repeat the opener: two display formulas in one paragraph stay plain. */
+export function displayMath(text: string): string | null {
+  const t = text.trim();
+  for (const [open, close] of [
+    ['$$', '$$'],
+    ['\\[', '\\]'],
+  ] as const) {
+    if (t.length > open.length + close.length && t.startsWith(open) && t.endsWith(close)) {
+      const inner = t.slice(open.length, t.length - close.length).trim();
+      if (inner !== '' && !inner.includes(open)) return inner;
+    }
+  }
+  return null;
 }
 
 /** A run of an answer's text, in one style, and the index of the piece it came from (null when no piece does). */
 export interface Run {
   text: string;
-  style: 'plain' | 'code' | 'bold';
+  style: InlineStyle;
   piece: number | null;
 }
 
-/** An answer's block with its runs. A code block is shown whole, in code style. */
+/** An answer's block with its runs. A code block is shown whole, in code style; a math block is one display formula. */
 export type Laid =
-  { kind: 'text'; runs: Run[] } | { kind: 'code'; language: string; text: string; runs: Run[] };
+  | { kind: 'text'; runs: Run[] }
+  | { kind: 'code'; language: string; text: string; runs: Run[] }
+  | { kind: 'math'; latex: string; runs: Run[] };
 
 interface Span {
   from: number;
@@ -210,7 +255,8 @@ interface Span {
 
 /**
  * The answer as blocks of runs, cut wherever a piece begins or ends. The plain and the traced view both come from
- * here, so the markup reads the same with the trace on: the pieces only say where each run came from.
+ * here, so the markup reads the same with the trace on: the pieces only say where each run came from. LaTeX is
+ * typeset in the plain view only: the traced view shows the source, so a piece never splits a formula in two.
  */
 export function layout(text: string, pieces: Piece[]): Laid[] {
   const spans = pieceSpans(pieces);
@@ -219,7 +265,16 @@ export function layout(text: string, pieces: Piece[]): Laid[] {
       const runs = cut(text, b.start, b.start + b.text.length, 'plain', spans);
       return { kind: 'code', language: b.language, text: b.text, runs };
     }
-    const runs = inline(b.text).flatMap((r) =>
+    if (spans.length === 0) {
+      const latex = displayMath(b.text);
+      if (latex !== null)
+        return {
+          kind: 'math',
+          latex,
+          runs: [{ text: b.text, style: 'math', piece: null }],
+        };
+    }
+    const runs = inline(b.text, spans.length === 0).flatMap((r) =>
       cut(text, b.start + r.start, b.start + r.start + r.text.length, r.style, spans),
     );
     return { kind: 'text', runs };
