@@ -439,6 +439,41 @@ void mtp_host() {
   expect(same && inexact == 0, "mtp: packed expert blob decodes to the g128 codes and scales (gate|up, down, fp16 exact, padding zero)");
 }
 
+// The MTP layer's routed-expert form, read from expert 0's gate_proj tensors: each stored form is told apart (FP8's
+// weight beside its weight_scale_inv is not taken as BF16), and a layer in none of them is refused naming the
+// tensors looked for instead of failing later on one missing name.
+void mtp_expert_formats() {
+  namespace q38 = xenithium::arch::qwen38;
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-mtp-format-" + std::to_string(::getpid()));
+  const std::string P = "mtp.layers.0.mlp.experts.0.gate_proj.";
+  auto tensor = [&](const std::string &part, const char *dtype, int elem_bytes, int at) {  // 4 bytes at `at`
+    constexpr int kBytes = 4;
+    return "\"" + P + part + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + std::to_string(kBytes / elem_bytes) + "],\"data_offsets\":[" +
+           std::to_string(at) + "," + std::to_string(at + kBytes) + "]}";
+  };
+  auto format_of = [&](const std::string &tensors, std::string *error) -> std::optional<q38::MtpExpertFormat> {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_shard(dir / "m-1.safetensors", "{" + tensors + "}", std::string(16, '\0'));
+    try {
+      return q38::mtp_expert_format(m::Checkpoint::open(dir.string()));
+    } catch (const std::exception &e) {
+      if (error) *error = e.what();
+      return std::nullopt;
+    }
+  };
+  using F = q38::MtpExpertFormat;
+  expect(format_of(tensor("qweight", "I32", 4, 0) + "," + tensor("scales", "F16", 2, 4), nullptr) == F::int4_g128, "mtp format: qweight + scales = a baked g128 drafter");
+  expect(format_of(tensor("weight_packed", "I32", 4, 0) + "," + tensor("weight_scale", "BF16", 2, 4), nullptr) == F::int4_g32, "mtp format: weight_packed = int4 g32");
+  expect(format_of(tensor("weight", "F8_E4M3", 1, 0) + "," + tensor("weight_scale_inv", "F32", 4, 4), nullptr) == F::fp8, "mtp format: weight + weight_scale_inv = FP8");
+  expect(format_of(tensor("weight", "BF16", 2, 0), nullptr) == F::bf16, "mtp format: a BF16 weight = BF16 (quantised at load)");
+  std::string error;
+  expect(!format_of(tensor("weight", "F32", 4, 0), &error) && error.find(P + "qweight, weight_packed") != std::string::npos,
+         "mtp format: an F32 weight is refused naming the forms looked for (" + error + ")");
+  fs::remove_all(dir);
+}
+
 // A dense Llama-family checkpoint (arch llama: Nanbeige4.3-33B-INT4, compressed-tensors int4 asymmetric g32): config
 // selects the module, the checkpoint validates, the zero points' layout, the budget arithmetic and the dense plan.
 void real_model_flint() {
@@ -1701,6 +1736,7 @@ int main() {
     weights_identity();
     bulk_synthetic();
     mtp_host();
+    mtp_expert_formats();
     real_model();
     real_model_qwen35();
     real_model_llama();

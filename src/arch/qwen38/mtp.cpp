@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen38/mtp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -76,7 +77,54 @@ MtpExpertFormat mtp_expert_format(const model::Checkpoint &ck) {
   const auto has = [&](const char *part) { return ck.find(mtp_expert_name(0, "gate_proj", part)) != nullptr; };
   if (has("qweight")) return MtpExpertFormat::int4_g128;
   if (has("weight_scale_inv")) return MtpExpertFormat::fp8;
-  return MtpExpertFormat::int4_g32;
+  if (has("weight_packed")) return MtpExpertFormat::int4_g32;
+  if (const model::TensorInfo *w = ck.find(mtp_expert_name(0, "gate_proj", "weight")); w && w->dtype == model::DType::bf16)
+    return MtpExpertFormat::bf16;
+  throw std::runtime_error("qwen38 mtp: the MTP layer's routed experts are in no form the drafter loads (looked for " + mtp_expert_name(0, "gate_proj", "") +
+                           "qweight, weight_packed, weight + weight_scale_inv or a BF16 weight); bake a drafter with xenithium-bake mtp and give "
+                           "its directory");
+}
+
+namespace {
+// AutoRound's fp16 scale floor (quant::ar_scale): a group whose scale rounds to 0 in fp16 takes the smallest positive
+// fp16, 2^-24, so its codes stay finite.
+constexpr float kFp16Smallest = 5.9604645e-8f;
+constexpr float kW4CodeMin = -8.f, kW4CodeMax = 7.f;
+constexpr float kW4ExtremeCode = -kW4CodeMin;  // the dominant extreme's code magnitude, 2^(bits - 1)
+
+// One group's AutoRound RTN scale: the dominant extreme on code -8, a tie to the negative side.
+float autoround_rtn_scale(std::span<const float> group) {
+  float wmin = 0.f, wmax = 0.f;
+  for (const float w : group) {
+    wmin = std::min(wmin, w);
+    wmax = std::max(wmax, w);
+  }
+  const float extreme = -wmin >= wmax ? wmin : wmax;
+  const float s = fp16_value(fp16_bits(-extreme / kW4ExtremeCode));
+  return s != 0.f ? s : kFp16Smallest;
+}
+}  // namespace
+
+W4Rows mtp_rtn_g128(std::span<const uint16_t> bf16, int n, int k) {
+  constexpr int G = k::kW4Group;
+  if (n <= 0 || k <= 0 || k % G || bf16.size() != static_cast<size_t>(n) * k)
+    throw std::invalid_argument("mtp_rtn_g128: " + std::to_string(bf16.size()) + " values for [" + std::to_string(n) + "][" + std::to_string(k) +
+                                "] (k must be a multiple of " + std::to_string(G) + ")");
+  W4Rows m;
+  m.n = n, m.k = k, m.G = G;
+  m.q.resize(bf16.size());
+  m.s.resize(static_cast<size_t>(n) * (k / G));
+  std::array<float, G> w{};
+  for (int r = 0; r < n; ++r)
+    for (int g = 0; g < k / G; ++g) {
+      const size_t at = static_cast<size_t>(r) * k + static_cast<size_t>(g) * G;
+      for (int i = 0; i < G; ++i) w[static_cast<size_t>(i)] = k::bf16_value(bf16[at + static_cast<size_t>(i)]);
+      const float s = autoround_rtn_scale(w);
+      m.s[static_cast<size_t>(r) * (k / G) + g] = s;
+      for (int i = 0; i < G; ++i)
+        m.q[at + static_cast<size_t>(i)] = static_cast<int8_t>(std::clamp(std::nearbyint(w[static_cast<size_t>(i)] / s), kW4CodeMin, kW4CodeMax));
+    }
+  return m;
 }
 
 W4Rows mtp_unpack_g32(const uint8_t *pk, const uint16_t *sc, int n, int kd) {

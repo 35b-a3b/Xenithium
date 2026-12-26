@@ -145,6 +145,35 @@ W4Rows mtp_proj_g32(const model::Checkpoint &ck, int e, const char *proj, int n,
   return g128;
 }
 
+// One projection [n][kd] of a BF16 expert (MtpExpertFormat::bf16), quantised to g128 by mtp_rtn_g128 (the codes
+// xenithium-bake mtp writes); adds its error against the BF16 weights to err.
+W4Rows mtp_proj_bf16(const model::Checkpoint &ck, int e, const char *proj, int n, int kd, MtpRequantError &err) {
+  const auto &tw = ck.at(mtp_expert_name(e, proj, "weight"));
+  if (tw.dtype != model::DType::bf16 || tw.shape != std::vector<int64_t>{n, kd})
+    throw std::runtime_error("qwen38 mtp: " + tw.name + " is " + tw.dtype_str + " with " + std::to_string(tw.numel()) + " values in " +
+                             std::to_string(tw.shape.size()) + " dims, want BF16 [" + std::to_string(n) + ", " + std::to_string(kd) + "]");
+  const auto raw = read_tensor(ck, tw);
+  const std::span<const uint16_t> w(reinterpret_cast<const uint16_t *>(raw.data()), raw.size() / 2);
+  W4Rows g128 = mtp_rtn_g128(w, n, kd);
+  for (size_t i = 0; i < w.size(); ++i) {
+    const double a = k::bf16_value(w[i]), b = static_cast<double>(g128.q[i]) * g128.s[i / k::kW4Group];
+    err.err2 += (a - b) * (a - b);
+    err.ref2 += a * a;
+  }
+  return g128;
+}
+
+// One projection of expert e as the g128 rows the drafter runs, read from the checkpoint's int4 or BF16 form.
+W4Rows mtp_proj_rows(const model::Checkpoint &ck, MtpExpertFormat format, int e, const char *proj, int n, int kd, MtpRequantError &err) {
+  switch (format) {
+    case MtpExpertFormat::int4_g128: return mtp_proj_g128(ck, e, proj, n, kd);
+    case MtpExpertFormat::int4_g32: return mtp_proj_g32(ck, e, proj, n, kd, err);
+    case MtpExpertFormat::bf16: return mtp_proj_bf16(ck, e, proj, n, kd, err);
+    case MtpExpertFormat::fp8: break;
+  }
+  throw std::logic_error("qwen38 mtp: FP8 experts are packed by pack_mtp_experts_fp8, not as int4 rows");
+}
+
 }  // namespace
 
 kernels::MoeShape Model::mtp_moe_shape(int c) const {
@@ -391,8 +420,7 @@ void Model::load_mtp(const std::string &dir) {
     const int n[3] = {I, I, H}, kd[3] = {H, H, I};
     W4Rows m[3];
     MtpRequantError expert_err;
-    for (size_t j = 0; j < kProj.size(); ++j)
-      m[j] = format == MtpExpertFormat::int4_g128 ? mtp_proj_g128(ck, e, kProj[j], n[j], kd[j]) : mtp_proj_g32(ck, e, kProj[j], n[j], kd[j], expert_err);
+    for (size_t j = 0; j < kProj.size(); ++j) m[j] = mtp_proj_rows(ck, format, e, kProj[j], n[j], kd[j], expert_err);
     std::vector<uint8_t> full(lay.stride);
     inexact += mtp_pack_expert(lay, m[0], m[1], m[2], full.data());
     if (tp) {

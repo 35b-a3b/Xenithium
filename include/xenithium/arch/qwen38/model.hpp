@@ -466,7 +466,7 @@ struct ModelLoadStats {
   int w4_overrides = 0;               // plan matrices switched int8 -> int4 RTN (ModelOptions:w4_tensors)
   double mtp_s = 0;                   // drafter load (dense + experts read, requant, pack, upload)
   int64_t mtp_scales_inexact = -1;    // drafter g128 scales not exact in fp16 (-1 = no drafter)
-  double mtp_requant_err = 0;         // drafter experts: rms(g128 - g32) / rms(g32), all weights
+  double mtp_requant_err = 0;         // drafter experts: rms(g128 - stored) / rms(stored), all weights (stored: g32 or BF16)
   uint64_t mtp_vram = 0;              // drafter bytes per card (dense + experts + KV)
   int mtp_bf16_overrides = 0;         // drafter plan matrices switched int8 -> bf16 (ModelOptions::mtp_bf16_tensors)
 };
