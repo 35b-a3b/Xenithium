@@ -3,8 +3,10 @@
 // layout, and whole screen flows on an off-screen canvas (no terminal, no processes).
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,6 +23,7 @@
 
 #include "app.hpp"
 #include "bench.hpp"
+#include "launching.hpp"
 #include "log_tail.hpp"
 #include "proc.hpp"
 #include "settings.hpp"
@@ -976,6 +979,55 @@ void test_serving_command() {
   expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
 }
 
+// The server is known by its argv[0], not by comm: the settings bridge re-starts it through /proc/self/exe
+// (tools/server/options.cpp) and the kernel then names the process "exe". A renamed `sleep` reads the same way.
+void test_named_server() {
+  expect(named_server({"./build/xenithium-server", "--settings", "x"}), "server name: the started name is the server");
+  expect(named_server({"/work/build/xenithium-server"}), "server name: an absolute path's last word is the server");
+  expect(!named_server({"xenithium-server-x"}), "server name: the name is exact, no other program passes");
+  expect(!named_server({"bash", "scripts/start-server.sh"}), "server name: the shell running the start script is not it");
+  expect(!named_server({}), "server name: no argv is no server");
+
+  const pid_t child = fork();
+  if (child == 0) {
+    execl("/bin/sleep", "xenithium-server", "30", static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  if (child < 0) {
+    expect(false, "server identity: fork for the renamed sleep");
+    return;
+  }
+  bool seen = false;  // its /proc entry needs the exec to have landed
+  for (int i = 0; i < 100 && !seen; ++i) {
+    usleep(20000);
+    seen = proc_is_server(child);
+  }
+  std::string comm;
+  {
+    std::ifstream c("/proc/" + std::to_string(child) + "/comm");
+    std::getline(c, comm);
+  }
+  expect(seen && comm == "sleep", "server identity: comm differs, argv[0] names it (a re-started server reads the same)");
+  bool found = false;
+  for (const ProcInfo &p : find_servers()) found |= p.pid == child;
+  expect(found, "server identity: the scan finds the named server");
+  const char *tmpl = std::getenv("TMPDIR");
+  std::string dir = std::string(tmpl && *tmpl ? tmpl : "/tmp") + "/xen-pid-XXXXXX";
+  if (mkdtemp(dir.data())) {
+    write(dir + "/server.pid", std::to_string(child) + " 8123\n");
+    const std::optional<RecordedServer> rs = recorded_server(dir);
+    expect(rs && rs->pid == child && rs->port == 8123, "server identity: the recorded pid is known by name, not by comm");
+    std::remove((dir + "/server.pid").c_str());
+    rmdir(dir.c_str());
+  } else {
+    expect(false, "server identity: mkdtemp for the pid file");
+  }
+  kill(child, SIGKILL);
+  int st = 0;
+  waitpid(child, &st, 0);
+  expect(!proc_is_server(child), "server identity: an ended pid is no server");
+}
+
 // The console adopts only servers of its own account: it sends them its admin token.
 void test_owned_by_this_user() {
   expect(owned_by_this_user(getpid()) && !owned_by_this_user(0) && !owned_by_this_user(-1), "servers: this process is ours; no pid is not");
@@ -1915,6 +1967,7 @@ int main() {
   test_exit_reason();
   test_crash_report_lines();
   test_serving_command();
+  test_named_server();
   test_owned_by_this_user();
   test_listens_on();
   test_private_dir();

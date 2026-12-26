@@ -1135,6 +1135,8 @@ void test_adopt() {
   second.start();
   const bool adopted = wait_for([&] { return second.server.state() == ServerState::serving; }, std::chrono::seconds(10));
   expect(adopted && int_at(second.server.info(), "pid") == pid, "adopt: a server named by server.pid is found and followed");
+  const std::string adopted_model = string_at(second.server.info(), "model_id").value_or("");
+  expect(adopted_model == "stubmodel", "adopt: the settings file's XEN_MODEL names the model, so Restart has one");
   expect(second.activity.entries(5).size() > 0 && second.activity.entries(5)[0].text.find("Found the running server") != std::string::npos, "adopt: noted in the activity");
   second.server.stop();
   // Not the console's child here: it ends as a zombie of this test process until reaped.

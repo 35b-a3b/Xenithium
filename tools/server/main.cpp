@@ -5,6 +5,8 @@
 // (text:open_chat_format) and its serving backend (serve:open_backend: loads the model, owns it, warms it up). The
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and
 // EOS ids).
+#include <sys/prctl.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -405,6 +407,10 @@ int server_main(int argc, char **argv) {
 // the stack in the log: util/crash_report.hpp. An exception exits 1 without unwinding: catching it in main hung in the
 // destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
+  // The settings bridge re-starts this program through /proc/self/exe (options.cpp apply_environment), which leaves
+  // the process named "exe" in the kernel's comm: keep the full name, so the launcher's adoption, pgrep and top go
+  // on seeing xenithium-server however the server was brought up (tools/launch/proc.cpp names by argv[0] as well).
+  prctl(PR_SET_NAME, "xenithium-server", 0, 0, 0);
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
