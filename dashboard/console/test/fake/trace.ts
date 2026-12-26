@@ -143,7 +143,7 @@ const EXAMPLES: Record<string, string> = {
   'Write a haiku about GPU cores':
     '\nThirty-two small cores\nwake to read the weights once more,\none token at a time.',
   'Show me Euler and a sum':
-    ' Euler says $e^{i\\pi}+1=0$, while $5 and $6 stay money.\n\n$$\\sum_{n=1}^{k} n = \\frac{k(k+1)}{2}$$',
+    ' Euler says $e^{i\\pi}+1=0$, while $5 and $6 stay money.\n\n$$\\sum_{n=1}^{k} n = \\frac{k(k+1)}{2}$$\n\n\\[\nE = mc^2\n\\]',
 };
 const GENERIC =
   ' This reply is recorded for the fake engine. With xenithium-server, the engine writes it and the trace shows every step.';

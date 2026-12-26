@@ -88,7 +88,6 @@ describe('chat', () => {
       { text: ' here', style: 'plain', start: 9 },
     ]);
     expect(chat.inline('half \\(x')).toEqual([{ text: 'half \\(x', style: 'plain', start: 0 }]);
-    expect(chat.inline('$x$', false)).toEqual([{ text: '$x$', style: 'plain', start: 0 }]);
   });
   it('takes a whole-block display formula as a math block', () => {
     const latex = '\\frac{a}{b}';
@@ -104,16 +103,20 @@ describe('chat', () => {
       },
     ]);
   });
-  it('shows the traced view the LaTeX source', () => {
-    const laid = chat.layout('so $x$ wins', [piece('so $x$', 'draft', 1), piece(' wins', 'model', 1)]);
+  it('keeps a formula whole in the traced view, owned by the piece that began it', () => {
+    const laid = chat.layout('so $x$ wins', [piece('so $', 'draft', 1), piece('x$ wins', 'model', 2)]);
     expect(laid).toEqual([
       {
         kind: 'text',
         runs: [
-          { text: 'so $x$', style: 'plain', piece: 0 },
+          { text: 'so ', style: 'plain', piece: 0 },
+          { text: 'x', style: 'math', piece: 1 },
           { text: ' wins', style: 'plain', piece: 1 },
         ],
       },
+    ]);
+    expect(chat.layout('$$x$$', [piece('$$x$$', 'draft', 1)])).toEqual([
+      { kind: 'math', latex: 'x', runs: [{ text: '$$x$$', style: 'math', piece: null }] },
     ]);
   });
   it('cuts the runs where the pieces change, and the text stays the same', () => {

@@ -182,10 +182,7 @@ export type InlineStyle = 'plain' | 'code' | 'bold' | 'math';
  * decimal point or whitespace is left as text and the scan continues after it. Leftmost match wins, so a code span
  * keeps any `$` inside it, and `$$` is tried before `$` at the same spot. Markup is never executed, only styled.
  */
-export function inline(
-  text: string,
-  allowMath = true,
-): { text: string; style: InlineStyle; start: number }[] {
+export function inline(text: string): { text: string; style: InlineStyle; start: number }[] {
   const out: { text: string; style: InlineStyle; start: number }[] = [];
   const re =
     /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\$\$([^$]+)\$\$|\\\[([\s\S]+?)\\\]|\\\(([^\n]+?)\\\)|\$([^$\n]+)\$/g;
@@ -198,19 +195,16 @@ export function inline(
   };
   for (let m = re.exec(text); m; m = re.exec(text)) {
     if (m.index > at) pushPlain(text.slice(at, m.index), at);
-    const code = m[1] !== undefined ? m[1] : undefined;
-    const bold = m[2] !== undefined ? m[2] : undefined;
+    const code = m[1];
+    const bold = m[2];
     // The `$` form keeps its delimiters when the body reads as money, so the text of the answer is unchanged.
     const dollar = m[6] !== undefined;
     const body = m[3] ?? m[4] ?? m[5] ?? m[6];
     const math =
-      body !== undefined && allowMath && body.trim() !== '' && (!dollar || !/^[\d.\s]/.test(body))
-        ? body
-        : undefined;
+      body !== undefined && body.trim() !== '' && (!dollar || !/^[\d.\s]/.test(body)) ? body : undefined;
     if (code !== undefined) out.push({ text: code, style: 'code', start: m.index + 1 });
     else if (bold !== undefined) out.push({ text: bold, style: 'bold', start: m.index + 2 });
-    else if (math !== undefined)
-      out.push({ text: math, style: 'math', start: m.index + (dollar ? 1 : m[3] !== undefined ? 2 : 2) });
+    else if (math !== undefined) out.push({ text: math, style: 'math', start: m.index + (dollar ? 1 : 2) });
     else pushPlain(m[0], m.index);
     at = m.index + m[0].length;
   }
@@ -255,27 +249,32 @@ interface Span {
 
 /**
  * The answer as blocks of runs, cut wherever a piece begins or ends. The plain and the traced view both come from
- * here, so the markup reads the same with the trace on: the pieces only say where each run came from. LaTeX is
- * typeset in the plain view only: the traced view shows the source, so a piece never splits a formula in two.
+ * here, so the markup reads the same with the trace on: the pieces only say where each run came from. A formula is
+ * one unit - it is never cut at a piece edge (KaTeX cannot typeset a piece of one); the piece holding its first
+ * token owns it, and a whole-block formula shows uncoloured.
  */
 export function layout(text: string, pieces: Piece[]): Laid[] {
   const spans = pieceSpans(pieces);
+  const pieceAt = (at: number): number | null => {
+    for (const s of spans) if (at >= s.from && at < s.to) return s.piece;
+    return null;
+  };
   return blocks(text).map((b): Laid => {
     if (b.kind === 'code') {
       const runs = cut(text, b.start, b.start + b.text.length, 'plain', spans);
       return { kind: 'code', language: b.language, text: b.text, runs };
     }
-    if (spans.length === 0) {
-      const latex = displayMath(b.text);
-      if (latex !== null)
-        return {
-          kind: 'math',
-          latex,
-          runs: [{ text: b.text, style: 'math', piece: null }],
-        };
-    }
-    const runs = inline(b.text, spans.length === 0).flatMap((r) =>
-      cut(text, b.start + r.start, b.start + r.start + r.text.length, r.style, spans),
+    const latex = displayMath(b.text);
+    if (latex !== null)
+      return {
+        kind: 'math',
+        latex,
+        runs: [{ text: b.text, style: 'math', piece: null }],
+      };
+    const runs = inline(b.text).flatMap((r) =>
+      r.style === 'math'
+        ? [{ text: r.text, style: r.style, piece: pieceAt(b.start + r.start) }]
+        : cut(text, b.start + r.start, b.start + r.start + r.text.length, r.style, spans),
     );
     return { kind: 'text', runs };
   });

@@ -509,10 +509,9 @@ export class FakeEngine {
     const capped = asked !== null && level !== asked;
     const trace = asked !== null;
     // The Chat screen's replies are the recording; the Lab's follow the prompt, and a prompt with an example of its
-    // own gets that example (so a chat e2e can ask for LaTeX and read what the answer renders).
+    // own gets that example in both views (so a chat e2e can ask for LaTeX plain and traced and read what renders).
     const askedPrompt = (b.messages?.at(-1)?.content ?? '').trim();
-    const reply =
-      level === null && hasExample(askedPrompt) ? answerFor(askedPrompt, ANSWER, ANSWERED) : ANSWER;
+    const reply = hasExample(askedPrompt) ? answerFor(askedPrompt, ANSWER, ANSWERED) : ANSWER;
     let record: TraceRecord | null = null;
     if (level !== null) {
       const prompt = b.messages?.at(-1)?.content ?? '';
@@ -521,8 +520,9 @@ export class FakeEngine {
         id,
         model,
         prompt,
-        // The Chat screen's replies are the recording; the Lab's follow the prompt.
-        answer: askedRaw === true ? ANSWER : answerFor(prompt, ANSWER, ANSWERED),
+        // The Chat screen's replies are the recording, the Lab's follow the prompt; an example prompt keeps its
+        // example in both views.
+        answer: !hasExample(prompt) && askedRaw === true ? ANSWER : answerFor(prompt, ANSWER, ANSWERED),
         cached: 20,
         level,
         capped,
