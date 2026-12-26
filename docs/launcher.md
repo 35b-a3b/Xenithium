@@ -272,9 +272,11 @@ The Logs tab says why, in words, in its status line and as a `launcher: the serv
   `host RSS X GiB, Y / Z GiB free`, and when the free RAM falls under 8 % of the host (at least 3 GiB) it writes
   `server: WARNING host RAM low: ...` once (a recovery is logged once, and the next fall below the floor warns again).
 - **killed by SIGKILL** from this launcher (Stop, then Kill now) or from another process (no OOM entry for the pid).
-- **crashed** (SIGSEGV / SIGABRT / SIGBUS / SIGILL / SIGFPE): the server writes `server: crashed on SIGSEGV ...` and a
-  backtrace to its log before it dies.
-- **exited with status 1 / 2**: the server's own error (status 2 = refused settings) is the last line of its log.
+- **crashed** (SIGSEGV / SIGABRT / SIGBUS / SIGILL / SIGFPE): the server writes `server: crashed on SIGSEGV ...` and
+  then the stack where it stopped before it dies, a line per frame: `  #0 <function> at <source file>:<line>` for the
+  engine's own code, `  #3 <function> in <library>` for a library's.
+- **exited with status 1 / 2**: the server's own error (status 2 = refused settings) is its last `server:` line. After
+  an error the server did not expect (status 1), the frames where it was raised follow that line in the same form.
 
 A server started outside the launcher (adopted from `server.pid`) has no exit status; an OOM kill is still found in the
 kernel log by its pid.

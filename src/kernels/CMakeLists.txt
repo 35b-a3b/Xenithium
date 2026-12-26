@@ -47,7 +47,7 @@ set_target_properties(xenithium_pack PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(xenithium_pack PUBLIC Threads::Threads)  # the MoE CPU path's pool (moe/moe_cpu.cpp)
 
 add_library(xenithium_kernels_xl SHARED ${XENITHIUM_KERNELS_XL})
-target_compile_options(xenithium_kernels_xl PRIVATE ${XENITHIUM_SYCL_FLAGS})
+target_compile_options(xenithium_kernels_xl PRIVATE ${XENITHIUM_SYCL_FLAGS} ${XENITHIUM_LINE_TABLES})
 target_link_options(xenithium_kernels_xl PRIVATE -fsycl -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS} "-fsycl-targets=${XENITHIUM_SYCL_TARGET}"
                     "-Xsycl-target-backend=${XENITHIUM_SYCL_TARGET}" "-device ${XENITHIUM_SYCL_DEVICE} -options -doubleGRF")
 target_include_directories(xenithium_kernels_xl PUBLIC ${PROJECT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

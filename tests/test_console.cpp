@@ -668,6 +668,27 @@ void test_hub_and_history() {
   expect(h.points(0).size() == 2, "history: points older than 15 minutes leave");
 }
 
+// A crash report in the followed server log: its stack frames take the level of the report line above them (a frame
+// naming throw_error is no error of its own, a frame of an error report is part of it).
+void test_server_log_levels() {
+  EventHub hub;
+  LogBook log(hub, "");
+  const fs::path file = scratch_dir("server-log-levels") / "server.log";
+  write_file(file,
+             "server: stub engine on http://127.0.0.1:8000 (model m, max_model_len 1024)\n"
+             "server: crashed on SIGSEGV (segmentation fault) (signal 11, exit status 139); backtrace:\n"
+             "  #0 xenithium::core::BatchEngine::loop() at src/core/batch_engine.cpp:812\n"
+             "  #1 xenithium::l0::throw_error(_ze_result_t, char const*) in libxenithium_kernels.so\n");
+  log.follow_server_log(file.string());
+  log.poll_server_log();
+  const std::vector<LogLine> kept = log.lines(10, std::nullopt);
+  const bool levels = kept.size() == 4 && kept[0].level == LogLevel::ok && kept[1].level == LogLevel::error && kept[2].level == LogLevel::error &&
+                      kept[3].level == LogLevel::error;
+  expect(levels, "server log: a crash report's frames take its level (" + std::to_string(kept.size()) + " lines)");
+  expect(level_of_server_line("  #0 xenithium::l0::throw_error(_ze_result_t, char const*) at src/rt/l0.cpp:41", LogLevel::info) == LogLevel::info,
+         "server log: a frame after an info line stays info, whatever its words");
+}
+
 // A log line per request: one when a tick first shows it, none while it keeps running, one when it ends; the lines'
 // words; and the bytes a process has read (the load bar while a server reads its checkpoint).
 void test_request_lines() {
@@ -1143,6 +1164,7 @@ int main(int argc, char **argv) {
   test_shipped_console_env();
   test_assets_and_machine();
   test_hub_and_history();
+  test_server_log_levels();
   test_request_lines();
   test_static_and_proxy();
   test_refused_admin_token();

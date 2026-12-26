@@ -344,14 +344,7 @@ void ServerControl::check_process() {
   if (code != INT_MIN) handle_exit(pid, code);
 }
 
-std::string ServerControl::last_error_line() const {
-  const std::vector<std::string> tail = log_.server_tail(kErrorSearchLines);
-  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
-    if (tone_of(*it) == LogTone::error) return *it;
-  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
-    if (!it->empty()) return *it;
-  return {};
-}
+std::string ServerControl::last_error_line() const { return failure_line(log_.server_tail(kErrorSearchLines)); }
 
 void ServerControl::handle_exit(pid_t pid, int code) {
   read_log();  // its last words

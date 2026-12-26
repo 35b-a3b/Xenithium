@@ -60,6 +60,12 @@ xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the car
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
 xenithium_test(workers LIBS xenithium_util)  # host worker threads: every item once, shared callers, a throwing range, start / stop
+# the fatal-error reports' stack traces: own frames to function + file:line from a DWARF 4 and a DWARF 5 unit, damaged
+# line tables and ELF files, the crash and uncaught-exception reports end to end in child processes
+xenithium_test(stack-trace LIBS xenithium_util)
+target_sources(xenithium-test-stack-trace PRIVATE stack_trace_dwarf5.cpp)
+set_source_files_properties(test_stack_trace.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=4)
+set_source_files_properties(stack_trace_dwarf5.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=5)
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap

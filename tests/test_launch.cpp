@@ -21,6 +21,7 @@
 
 #include "app.hpp"
 #include "bench.hpp"
+#include "log_tail.hpp"
 #include "proc.hpp"
 #include "settings.hpp"
 #include "term.hpp"
@@ -946,6 +947,25 @@ void test_exit_reason() {
              describe_exit(1).find("status 1") != std::string::npos && describe_exit(134).find("SIGABRT") != std::string::npos,
          "exit: statuses in words");
   expect(exit_reason(12345, 139, 0, false) == describe_exit(139), "exit: a crash needs no kernel log");
+}
+
+// A crash or uncaught-exception report in a server's log (util/crash_report.hpp): its stack frames carry no tone of
+// their own (a function named throw_error is no error line), and the line an alert shows is the report's cause.
+void test_crash_report_lines() {
+  const std::vector<std::string> crash = {"server: serving on http://0.0.0.0:8000 (model m, max_model_len 1024)", "",
+                                          "server: crashed on SIGSEGV (segmentation fault) (signal 11, exit status 139); backtrace:",
+                                          "  #0 xenithium::l0::throw_error(_ze_result_t, char const*) at src/rt/l0.cpp:41",
+                                          "  #1 std::terminate() in libstdc++.so.6", "  #2 libc.so.6+0x2a601"};
+  expect(is_stack_frame_line(crash[3]) && is_stack_frame_line(crash[5]) && !is_stack_frame_line(crash[2]) && !is_stack_frame_line("  #include") &&
+             !is_stack_frame_line("  #"),
+         "crash report: a frame line is known by its '  #N ' start");
+  expect(tone_of(crash[3]) == LogTone::plain && tone_of(crash[4]) == LogTone::plain && tone_of(crash[2]) == LogTone::error,
+         "crash report: frames have no tone of their own, the cause line is an error");
+  expect(failure_line(crash) == crash[2], "crash report: the alert line is the cause: " + failure_line(crash));
+  const std::vector<std::string> uncaught = {"server: chat: Jinja renderer over the checkpoint's chat template", "server: config.json: hidden_size is missing",
+                                             "  #0 xenithium::model::ModelConfig::load(std::string const&) at src/model/config.cpp:120",
+                                             "  #1 main at tools/server/main.cpp:410"};
+  expect(failure_line(uncaught) == uncaught[1], "uncaught exception: the alert line is the message, not the last frame: " + failure_line(uncaught));
 }
 
 void test_serving_command() {
@@ -1877,6 +1897,7 @@ int main() {
   test_keys();
   test_text();
   test_exit_reason();
+  test_crash_report_lines();
   test_serving_command();
   test_owned_by_this_user();
   test_listens_on();
