@@ -53,4 +53,13 @@ std::string mtp_expert_name(int expert, const char *proj, const char *part);
 // The MTP layer's routed experts' tensor-name prefix ("...mlp.experts."; mtp_expert_name's names start with it).
 std::string mtp_experts_prefix();
 
+// How a drafter checkpoint stores the MTP layer's routed experts (one tensor per expert and projection).
+enum class MtpExpertFormat {
+  int4_g32,   // compressed-tensors pack-quantized: weight_packed + bf16 weight_scale (re-quantised to g128 at load)
+  int4_g128,  // a baked drafter (xenithium-bake mtp): the target's GPTQ layout, qweight + fp16 scales
+  fp8,        // weight + weight_scale_inv, the FP8 target's format
+};
+// Read from expert 0's gate_proj tensors; a checkpoint with none of the others is taken as int4_g32.
+[[nodiscard]] MtpExpertFormat mtp_expert_format(const model::Checkpoint &ck);
+
 }  // namespace xenithium::arch::qwen38

@@ -98,6 +98,53 @@ void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, const 
   });
 }
 
+// The squared error of the g128 codes the drafter runs against the weights its checkpoint stores, summed over every
+// weight of every routed expert (LoadStats::mtp_requant_err).
+struct MtpRequantError {
+  double err2 = 0, ref2 = 0;
+};
+
+// One projection [n][kd] of a baked drafter's expert (MtpExpertFormat::int4_g128), taken as stored: the target's
+// GPTQ layout, symmetric (code q - 8), fp16 scales [kd / 128][n].
+W4Rows mtp_proj_g128(const model::Checkpoint &ck, int e, const char *proj, int n, int kd) {
+  constexpr int G = k::kW4Group;
+  const auto qw = read_tensor(ck, ck.at(mtp_expert_name(e, proj, "qweight")));
+  const auto sc = read_tensor(ck, ck.at(mtp_expert_name(e, proj, "scales")));
+  if (qw.size() != static_cast<size_t>(n) * kd / 2 || sc.size() != static_cast<size_t>(n) * (kd / G) * 2)
+    throw std::runtime_error("qwen38 mtp: unexpected g128 expert tensor shapes for expert " + std::to_string(e));
+  const auto *qp = reinterpret_cast<const uint32_t *>(qw.data());
+  const auto *sp = reinterpret_cast<const uint16_t *>(sc.data());
+  W4Rows w;
+  w.n = n, w.k = kd, w.G = G;
+  w.q.resize(static_cast<size_t>(w.n) * w.k);
+  w.s.resize(static_cast<size_t>(w.n) * (w.k / G));
+  for (int kk = 0; kk < w.k; ++kk)
+    for (int col = 0; col < w.n; ++col)
+      w.q[static_cast<size_t>(col) * w.k + kk] = static_cast<int8_t>(static_cast<int>((qp[static_cast<size_t>(kk / 8) * w.n + col] >> (4 * (kk % 8))) & 15u) - 8);
+  for (int g = 0; g < w.k / G; ++g)
+    for (int col = 0; col < w.n; ++col) w.s[static_cast<size_t>(col) * (w.k / G) + g] = fp16_value(sp[static_cast<size_t>(g) * w.n + col]);
+  return w;
+}
+
+// One projection [n][kd] of a compressed-tensors int4 g32 expert (MtpExpertFormat::int4_g32), re-quantised to g128;
+// adds its error against the g32 weights to err.
+W4Rows mtp_proj_g32(const model::Checkpoint &ck, int e, const char *proj, int n, int kd, MtpRequantError &err) {
+  const auto &tp = ck.at(mtp_expert_name(e, proj, "weight_packed"));
+  const auto &ts = ck.at(mtp_expert_name(e, proj, "weight_scale"));
+  if (tp.bytes != static_cast<uint64_t>(n) * kd / 2 || ts.dtype_str != "BF16" || ts.numel() != static_cast<int64_t>(n) * kd / 32)
+    throw std::runtime_error("qwen38 mtp: unexpected expert tensor shapes for expert " + std::to_string(e));
+  const auto pk = read_tensor(ck, tp);
+  const auto sb = read_tensor(ck, ts);
+  const W4Rows g32 = mtp_unpack_g32(pk.data(), reinterpret_cast<const uint16_t *>(sb.data()), n, kd);
+  W4Rows g128 = mtp_requant_g128(g32);
+  for (size_t i = 0; i < g32.q.size(); ++i) {
+    const double a = static_cast<double>(g32.q[i]) * g32.s[i / 32], b = static_cast<double>(g128.q[i]) * g128.s[i / 128];
+    err.err2 += (a - b) * (a - b);
+    err.ref2 += a * a;
+  }
+  return g128;
+}
+
 }  // namespace
 
 kernels::MoeShape Model::mtp_moe_shape(int c) const {
@@ -328,56 +375,24 @@ void Model::load_mtp(const std::string &dir) {
   }
   std::atomic<int64_t> inexact{0};
   std::mutex em;
-  double err2 = 0, ref2 = 0;
+  MtpRequantError requant;
   const int I = cfg_.moe_inter;
-  const bool gptq = ck.find(mtp_expert_name(0, "gate_proj", "qweight")) != nullptr;  // a baked drafter
   // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
   // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config.
-  const bool drafter_fp8 = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) != nullptr;
+  const MtpExpertFormat format = mtp_expert_format(ck);
+  const bool drafter_fp8 = format == MtpExpertFormat::fp8;
   if (drafter_fp8 != cfg_.fp8_experts())
     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
                              (cfg_.fp8_experts() ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
                              "(--mtp self, or a drafter baked like the target)");
   if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, ms_.shape.spans, opt_.threads, strides, host);
   else parallel_for_n(E, opt_.threads, [&](int e) {
-    W4Rows m[3];
-    const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+    constexpr std::array<const char *, 3> kProj = {"gate_proj", "up_proj", "down_proj"};
     const int n[3] = {I, I, H}, kd[3] = {H, H, I};
-    double le = 0, lr = 0;
-    if (gptq) {  // baked g128 experts (the target's GPTQ layout, symmetric: code q - 8, fp16 scales [k/128][n])
-      for (int j = 0; j < 3; ++j) {
-        const auto qw = read_tensor(ck, ck.at(mtp_expert_name(e, proj[j], "qweight")));
-        const auto sc = read_tensor(ck, ck.at(mtp_expert_name(e, proj[j], "scales")));
-        if (qw.size() != static_cast<size_t>(n[j]) * kd[j] / 2 || sc.size() != static_cast<size_t>(n[j]) * (kd[j] / 128) * 2)
-          throw std::runtime_error("qwen38 mtp: unexpected g128 expert tensor shapes for expert " + std::to_string(e));
-        const auto *qp = reinterpret_cast<const uint32_t *>(qw.data());
-        const auto *sp = reinterpret_cast<const uint16_t *>(sc.data());
-        W4Rows &w = m[j];
-        w.n = n[j], w.k = kd[j], w.G = 128;
-        w.q.resize(static_cast<size_t>(w.n) * w.k);
-        w.s.resize(static_cast<size_t>(w.n) * (w.k / 128));
-        for (int kk = 0; kk < w.k; ++kk)
-          for (int col = 0; col < w.n; ++col)
-            w.q[static_cast<size_t>(col) * w.k + kk] = static_cast<int8_t>(static_cast<int>((qp[static_cast<size_t>(kk / 8) * w.n + col] >> (4 * (kk % 8))) & 15u) - 8);
-        for (int g = 0; g < w.k / 128; ++g)
-          for (int col = 0; col < w.n; ++col) w.s[static_cast<size_t>(col) * (w.k / 128) + g] = fp16_value(sp[static_cast<size_t>(g) * w.n + col]);
-      }
-    }
-    for (int j = 0; !gptq && j < 3; ++j) {
-      const auto &tp_ = ck.at(mtp_expert_name(e, proj[j], "weight_packed"));
-      const auto &ts = ck.at(mtp_expert_name(e, proj[j], "weight_scale"));
-      if (tp_.bytes != static_cast<uint64_t>(n[j]) * kd[j] / 2 || ts.dtype_str != "BF16" || ts.numel() != static_cast<int64_t>(n[j]) * kd[j] / 32)
-        throw std::runtime_error("qwen38 mtp: unexpected expert tensor shapes for expert " + std::to_string(e));
-      const auto pk = read_tensor(ck, tp_);
-      const auto sb = read_tensor(ck, ts);
-      const W4Rows g32 = mtp_unpack_g32(pk.data(), reinterpret_cast<const uint16_t *>(sb.data()), n[j], kd[j]);
-      m[j] = mtp_requant_g128(g32);
-      for (size_t i = 0; i < g32.q.size(); ++i) {
-        const double a = static_cast<double>(g32.q[i]) * g32.s[i / 32], b = static_cast<double>(m[j].q[i]) * m[j].s[i / 128];
-        le += (a - b) * (a - b);
-        lr += a * a;
-      }
-    }
+    W4Rows m[3];
+    MtpRequantError expert_err;
+    for (size_t j = 0; j < kProj.size(); ++j)
+      m[j] = format == MtpExpertFormat::int4_g128 ? mtp_proj_g128(ck, e, kProj[j], n[j], kd[j]) : mtp_proj_g32(ck, e, kProj[j], n[j], kd[j], expert_err);
     std::vector<uint8_t> full(lay.stride);
     inexact += mtp_pack_expert(lay, m[0], m[1], m[2], full.data());
     if (tp) {
@@ -389,8 +404,8 @@ void Model::load_mtp(const std::string &dir) {
       std::memcpy(host[owner].data() + static_cast<size_t>(e % per) * strides[owner], full.data(), lay.stride);
     }
     std::lock_guard<std::mutex> l(em);
-    err2 += le;
-    ref2 += lr;
+    requant.err2 += expert_err.err2;
+    requant.ref2 += expert_err.ref2;
   });
   for (int c = 0; c < nc_; ++c) {
     Mtp::Card &X = M->cards[static_cast<size_t>(c)];
@@ -490,7 +505,7 @@ void Model::load_mtp(const std::string &dir) {
     for (const auto &kv : M->vdense->stats().card_bytes[0]) vram += kv.second;
   }
   ls_.mtp_scales_inexact = inexact.load();
-  ls_.mtp_requant_err = ref2 > 0 ? std::sqrt(err2 / ref2) : 0;
+  ls_.mtp_requant_err = requant.ref2 > 0 ? std::sqrt(requant.err2 / requant.ref2) : 0;
   ls_.mtp_vram = vram;
   ls_.mtp_s = since_s(t0);
   mtp_ = std::move(M);

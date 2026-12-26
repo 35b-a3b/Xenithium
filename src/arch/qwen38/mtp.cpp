@@ -72,6 +72,13 @@ std::string mtp_expert_name(int expert, const char *proj, const char *part) {
   return mtp_experts_prefix() + std::to_string(expert) + "." + proj + "." + part;
 }
 
+MtpExpertFormat mtp_expert_format(const model::Checkpoint &ck) {
+  const auto has = [&](const char *part) { return ck.find(mtp_expert_name(0, "gate_proj", part)) != nullptr; };
+  if (has("qweight")) return MtpExpertFormat::int4_g128;
+  if (has("weight_scale_inv")) return MtpExpertFormat::fp8;
+  return MtpExpertFormat::int4_g32;
+}
+
 W4Rows mtp_unpack_g32(const uint8_t *pk, const uint16_t *sc, int n, int kd) {
   W4Rows m;
   m.n = n;
