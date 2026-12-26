@@ -4492,6 +4492,45 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     expect(ss && s_good == 5 && s_bad == 5, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
                                                 std::to_string(s_bad) + "/5 broken markups refused (a JSON-style call and other spacing too)" + (ss ? swhy : " [" + terr + "]"));
   }
+  {  // Muse's tool grammar follows the reply's messages: a header names self, commentary, user or an offered tool
+    json::Value tl;
+    json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"kind":{"type":"string","enum":["a","b"]}},"required":["path","content"],"additionalProperties":false}}},
+                    {"type":"function","function":{"name":"now"}}])", tl);
+    auto P = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
+    auto C = [](const std::string &n, const std::string &b) {
+      return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n" + b + "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string next = "<|eom|><|start|>assistant", self = " to=self<|message|>Plan <atem:invoke name=\"x\"> to=foo." + next,
+                      two = P("path", "a") + P("content", "x < y </b>\n"),
+                      quote = "See\n<atem:function_calls>\n<atem:invoke name=\"demo\">\n" + P("m", "1") + "</atem:invoke>\n</atem:function_calls>\ndone";
+    struct Case { std::string text; bool syntax, strict; };
+    const Case cases[] = {{" to=user<|message|>Hi, to=bash <b>", true, true},
+                          {self + " to=user<|message|>Hi", true, true},
+                          {self + C("write", two), true, true},
+                          {C("now", "") + next + C("write", two), true, true},
+                          {C("write", P("mode", "420") + P("path", "a") + P("kind", "b") + P("content", "c")), true, true},
+                          {C("write", P("path", "a") + P("content", quote) + P("mode", "1")) + next + " to=user<|message|>ok", true, true},
+                          {self + C("bash", ""), false, false},
+                          {C("write.write", two), false, false},
+                          {" to=now<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n", false, false},
+                          {" to=write<|message|>{\"path\": 1}", false, false},
+                          {C("write", P("path", "a") + "oops"), false, false},
+                          {C("write", P("path", "a")), true, false},
+                          {C("write", two + P("mode", "abc")), true, false},
+                          {C("write", two + P("kind", "z")), true, false},
+                          {C("write", two + P("file", "z")), true, false}};
+    int right = 0;
+    std::string why, e;
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict)), -1, e);
+      for (const Case &c : cases) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(c.text)) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++right;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+  }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";
     std::string e1, e2;

@@ -2843,7 +2843,7 @@ struct Server::Impl final : core::EventSink {
             xg.source = json::dump(tag);
             xg.param = "tools";
             xg.server_chosen = true;
-            xg.client_text = level == 2;  // the offered tools' schemas; syntax is one fixed text
+            xg.client_text = level == 2 || frame;  // the offered tools' schemas (Muse: their names); else one fixed text
             constrained = true;
           }
       }
@@ -2905,13 +2905,17 @@ struct Server::Impl final : core::EventSink {
           }
     }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      const int32_t after = chat && thinking ? think_end : -1;
+      const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
+      const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
+      const int32_t after = chat && thinking && !headers ? think_end : -1;
       auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
         ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
         if (c.busy) e.retry_after_s = 1;
         return send_error(e);
       };
-      if (xg.on) {
+      if (headers && !framed) {
+        // a reply that goes on inside a message has no header to follow: unconstrained
+      } else if (xg.on) {
         // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
         // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
         text::StartWith with;
@@ -2940,8 +2944,7 @@ struct Server::Impl final : core::EventSink {
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
       // no </think> to wait for: the format is the answer message's, after the reasoning message
-      if (frame && chat && thinking && prompt.size() >= frame_prompt.size() &&
-          std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin()))
+      if (framed && thinking && !headers)
         sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
     }
     bool& echo = p.echo;

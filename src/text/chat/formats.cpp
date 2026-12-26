@@ -218,7 +218,9 @@ Value other_parameter(const Value &props, const Value &schema, ToolArgs parser) 
 // grammar that also fixes where the optional ones go makes a model that wrote a later one first leave the earlier one
 // out, or call again to add it. An optional one may repeat (the last value counts). Null: the schema has rules this
 // form does not hold (minProperties, not, ...).
-Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
+// `form` writes one parameter: form.one(name, its schema, the tool's schema), form.other(properties, additionalProperties).
+template <class Form>
+Value ordered_parameters(const Value &schema, const Form &form) {
   const std::string *type = schema.get_string("type");
   const Value *props = schema.get_object("properties"), *req = schema.get_array("required");
   if (!type || *type != "object" || !props || !refs_in_defs(schema)) return Value();
@@ -235,10 +237,10 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   Value optional = Value::array();
   for (const auto &kv : props->obj) {
     if (kv.first.empty() || kv.first.find_first_of("<>\n") != std::string::npos) return Value();
-    if (!is_required(kv.first)) optional.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+    if (!is_required(kv.first)) optional.push(form.one(kv.first, kv.second, schema));
   }
   if (const Value *more = schema.get("additionalProperties"); more && !(more->is_bool() && !more->b)) {
-    Value other = other_parameter(*props, *more, parser);
+    Value other = form.other(*props, *more);
     if (!other.is_object()) return Value();
     optional.push(std::move(other));
   }
@@ -251,7 +253,7 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   if (any_optional.is_object()) list.push(any_optional);
   for (const auto &kv : props->obj) {
     if (!is_required(kv.first)) continue;
-    list.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+    list.push(form.one(kv.first, kv.second, schema));
     if (any_optional.is_object()) list.push(any_optional);
   }
   if (list.arr.empty()) {  // no parameters
@@ -332,15 +334,22 @@ bool schema_variants(const Value &schema, const Value &root, int depth, std::vec
   return out.size() <= kMost;
 }
 
-// The parameters of a strict call to a tool: one form per variant of its schema. Null: as qwen_xml_parameters.
-Value strict_parameters(const Value &schema, ToolArgs parser) {
+struct QwenXmlForm {
+  ToolArgs parser;
+  Value one(const std::string &name, const Value &schema, const Value &tool_schema) const { return qwen_xml_parameter(name, schema, tool_schema, parser); }
+  Value other(const Value &props, const Value &schema) const { return other_parameter(props, schema, parser); }
+};
+
+// The parameters of a strict call to a tool: one form per variant of its schema. Null: as ordered_parameters.
+template <class Form>
+Value strict_parameters(const Value &schema, const Form &form) {
   std::vector<Value> variants;
   if (!schema_variants(schema, schema, 0, variants)) return Value();
   Value forms = Value::array();
   for (const Value &v : variants) {
-    Value form = qwen_xml_parameters(v, parser);
-    if (!form.is_object()) return Value();
-    forms.push(std::move(form));
+    Value params = ordered_parameters(v, form);
+    if (!params.is_object()) return Value();
+    forms.push(std::move(params));
   }
   return forms.arr.size() == 1 ? forms.arr[0] : elements("or", std::move(forms));
 }
@@ -353,7 +362,7 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
     const Value schema = text::tool_arguments_schema(t);
-    Value content = strict_parameters(schema, parser);
+    Value content = strict_parameters(schema, QwenXmlForm{parser});
     const bool by_parameter = content.is_object();
     if (!by_parameter) {
       content = typed("json_schema");
@@ -380,6 +389,122 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
   Value out = Value::object();
   out.set("type", Value::string("structural_tag"));
   out.set("format", std::move(fmt));
+  return out;
+}
+
+// ---- Muse: a reply is messages, " to=RECIPIENT<|message|>BODY<|eom|>" and then "<|start|>assistant" before each next
+// one. A call is a message to the tool. The grammar holds every header to self, commentary, user or an offered tool, and
+// the body of a tool's message to a call of that tool; the other bodies are free, markup quoted in them included.
+Value constant(std::string text) {
+  Value v = typed("const_string");
+  v.set("value", Value::string(std::move(text)));
+  return v;
+}
+Value sequence_of(std::vector<Value> parts) {
+  Value list = Value::array();
+  for (Value &p : parts) list.push(std::move(p));
+  return elements("sequence", std::move(list));
+}
+Value pattern(const char *regex) {
+  Value v = typed("regex");
+  v.set("pattern", Value::string(regex));
+  return v;
+}
+Value tag_of(std::string begin, Value content, std::string end) {
+  Value v = typed("tag");
+  v.set("begin", Value::string(std::move(begin)));
+  v.set("content", std::move(content));
+  v.set("end", Value::string(std::move(end)));
+  return v;
+}
+
+std::string muse_attribute(std::string_view s) {  // the template's esc_attr
+  std::string out;
+  for (const char c : s)
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '\r': case '\n': out += ' '; break;
+      default: out += c;
+    }
+  return out;
+}
+
+// `begin`, `name` when that is a format of its own, a raw value, the parameter's end. The value ends at its first closing
+// tag, or, once it has quoted the markup ("<atem:"), at any (as in the parser): never past the message.
+Value muse_raw_parameter(const std::string &begin, const Value &name) {
+  const std::string end = "</atem:parameter>\n";
+  Value plain = typed("any_text"), excludes = Value::array(), forms = Value::array();
+  excludes.push(Value::string("<atem:"));
+  plain.set("excludes", std::move(excludes));
+  // text without "<ate" and "</ate", the first "<atem:", then text without "<|e", "<|m", "<|s" (the message's end, the
+  // next header). Alternatives on one level: nested ones, or a repeated "<+", cost 100 ms a mask instead of 0.01.
+  Value quoting = pattern("([^<]|<<|<[^a/<]|<a[^t<]|<at[^e<]|</[^a<]|</a[^t<]|</at[^e<])*<atem:([^<]|<<|<[^|<]|<\\|[^ems<])*");
+  for (Value *value : {&plain, &quoting}) {
+    Value content = name.is_object() ? sequence_of({name, std::move(*value)}) : std::move(*value);
+    forms.push(tag_of(begin, std::move(content), end));
+  }
+  return elements("or", std::move(forms));
+}
+
+struct MuseForm {
+  Value one(const std::string &name, const Value &schema, const Value &tool_schema) const {
+    const std::string begin = "<atem:parameter name=\"" + muse_attribute(name) + "\">";
+    if (const Value *en = schema.get_array("enum"); en && !en->arr.empty() && std::ranges::all_of(en->arr, [](const Value &x) { return x.is_string(); })) {
+      Value any = Value::array();
+      for (const Value &x : en->arr) any.push(constant(begin + x.str + "</atem:parameter>\n"));
+      return any.arr.size() == 1 ? any.arr[0] : elements("or", std::move(any));
+    }
+    const std::vector<std::string> types = schema_types(&schema);
+    if (schema.get("$ref") ? false : std::ranges::find(types, "string") != types.end()) return muse_raw_parameter(begin, Value());
+    Value typed_schema = schema, value = typed("json_schema");
+    for (const char *defs : {"$defs", "definitions"})
+      if (const Value *d = tool_schema.get(defs)) typed_schema.set(defs, *d);
+    value.set("json_schema", std::move(typed_schema));
+    return tag_of(begin, std::move(value), "</atem:parameter>\n");
+  }
+  Value any(const std::string &name_pattern) const { return muse_raw_parameter("<atem:parameter name=\"", pattern(name_pattern.c_str())); }
+  Value other(const Value &props, const Value &) const {
+    std::vector<std::string> names;
+    for (const auto &kv : props.obj) {
+      if (std::ranges::any_of(kv.first, [](char c) { return static_cast<unsigned char>(c) >= 0x80 || c == '"' || c == '&' || c == '\''; })) return Value();
+      names.push_back(kv.first);
+    }
+    return any(other_names(names) + "\">");  // its type stays the parser's
+  }
+};
+
+Value muse_tool_grammar(const Value &tools, bool strict) {
+  const std::string start = "<|start|>assistant";
+  Value first = Value::array(), tags = Value::array();
+  for (const char *to : {"self", "commentary", "user"}) {
+    const std::string header = std::string(" to=") + to + "<|message|>";
+    first.push(constant(header));
+    tags.push(tag_of(start + header, constant(""), ""));
+  }
+  for (const Value &t : tools.arr) {
+    const Value *f = t.get_object("function");
+    const std::string *name = f ? f->get_string("name") : nullptr;
+    if (!name || name->empty() || name->find_first_of("<\r\n") != std::string::npos) return Value();  // a tool the headers could not name
+    Value params;
+    if (strict) params = strict_parameters(text::tool_arguments_schema(t), MuseForm{});
+    if (!params.is_object()) {
+      params = typed("star");
+      params.set("content", MuseForm{}.any("[^\"<>\\n]+\">"));
+    }
+    const std::string call = " to=" + *name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n";
+    first.push(tag_of(call, params, "</atem:invoke>\n</atem:function_calls>"));
+    tags.push(tag_of(start + call, std::move(params), "</atem:invoke>\n</atem:function_calls>"));
+  }
+  if (tags.arr.size() == 3) return Value();
+  Value rest = typed("triggered_tags"), triggers = Value::array(), out = typed("structural_tag");
+  triggers.push(Value::string("<|start|>"));
+  rest.set("triggers", std::move(triggers));
+  rest.set("tags", std::move(tags));
+  out.set("format", sequence_of({elements("or", std::move(first)), std::move(rest)}));
   return out;
 }
 
@@ -424,6 +549,7 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, strict);
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
