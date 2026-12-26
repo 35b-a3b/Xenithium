@@ -215,9 +215,15 @@
     </div>
   {/if}
   {#if !writing && m.text !== ''}
-    <div class="row phone">
+    <div class="row">
       <CopyButton text={m.text} what="answer" />
-      <button type="button" class="btn" aria-pressed={overlay} onclick={() => onoverlay(!overlay)}>
+      <!-- the same switch as the head checkbox, for the narrow layout that folds the drawer away -->
+      <button
+        type="button"
+        class="btn trace phone-only"
+        aria-pressed={overlay}
+        onclick={() => onoverlay(!overlay)}
+      >
         How it was generated
       </button>
     </div>
@@ -330,14 +336,14 @@
     border-radius: 4px;
     padding: 1px 4px;
   }
-  .phone {
+  .phone-only {
     display: none;
   }
   @media (max-width: 800px) {
-    .phone {
-      display: flex;
+    .phone-only {
+      display: inline-flex;
     }
-    .phone :global(.btn) {
+    .row :global(.btn) {
       min-height: 44px;
     }
   }
