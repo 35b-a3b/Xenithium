@@ -42,6 +42,7 @@
 #include "xenithium/server/spec_cache.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -2009,6 +2010,56 @@ struct ForcingSpec final : core::ConstraintSpec {
   explicit ForcingSpec(int64_t v) : V(v) {}
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
 };
+
+// A format that frames its reasoning and its answer as messages (Muse): the headers, free reasoning, then the inner constraint.
+void test_framed_constraint() {
+  class Only final : public core::TokenConstraint {  // allows token 40, then 41, ...
+   public:
+    const uint64_t *allowed() override { return mask_ = {uint64_t{1} << next_, 0}, mask_.data(); }
+    void accept(int32_t t) override { bad_ |= t != next_++; }
+    bool failed() const override { return bad_; }
+    std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Only>(*this); }
+
+   private:
+    std::vector<uint64_t> mask_;
+    int next_ = 40;
+    bool bad_ = false;
+  };
+  class OnlySpec final : public core::ConstraintSpec {
+   public:
+    std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Only>(); }
+  };
+  // 1 to, 2 =self, 3 =user, 4 <|message|>, 5 <|eom|>, 6 <|start|>, 7 assistant
+  const auto frame = std::make_shared<const text::MessageFrame>(
+      text::MessageFrame{.think = {1, 2, 4}, .answer = {1, 3, 4}, .end = 5, .next = {6, 7, 1, 3, 4}, .vocab = 100});
+  const auto spec = text::frame_constraint(std::make_shared<OnlySpec>(), frame);
+  const auto only = [](core::TokenConstraint &c, std::vector<int32_t> want) {
+    const uint64_t *m = c.allowed();
+    for (int32_t t = 0; m && t < 100; ++t)
+      if (core::mask_allows(m, t) != (std::find(want.begin(), want.end(), t) != want.end())) return false;
+    return m != nullptr;
+  };
+  auto c = spec->start();
+  bool ok = only(*c, {1}) && c->waiting_for() == -1 && c->try_accept(1) && only(*c, {2, 3}) && !c->try_accept(9) && c->try_accept(2) && only(*c, {4}) && c->try_accept(4);
+  expect(ok, "framed constraint: the reply opens with a message header");
+  ok = !c->allowed() && c->waiting_for() == 5 && c->starts_at(5) && !c->starts_at(4);
+  for (const int32_t t : {50, 1, 3, 4, 41}) c->accept(t);  // a header's words inside the reasoning are text
+  expect(ok && !c->allowed() && !c->failed(), "framed constraint: the reasoning is free");
+  c->accept(5);
+  std::vector<int32_t> f, f2;
+  c->forced(f, 16);
+  c->forced(f2, 2);
+  auto copy = c->clone();
+  ok = f == frame->next && f2 == std::vector<int32_t>({6, 7}) && copy;
+  for (const int32_t t : frame->next) ok = ok && only(*copy, {t}) && copy->try_accept(t);
+  expect(ok && only(*copy, {40}) && copy->try_accept(40) && only(*copy, {41}) && only(*c, {6}), "framed constraint: after it the answer's header, then the inner constraint; a copy walks alone");
+  auto direct = spec->start();
+  for (const int32_t t : {1, 3, 4}) direct->accept(t);
+  expect(only(*direct, {40}) && !direct->failed(), "framed constraint: an answer without reasoning is constrained from its first token");
+  auto off = spec->start();
+  off->accept(9);
+  expect(off->failed() && !off->failure().empty() && !off->allowed(), "framed constraint: a reply that leaves the headers fails with a reason");
+}
 
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
@@ -9568,6 +9619,7 @@ int main() {
   test_waiting_constraint_not_copied();
   test_grammar_draft_pick();
   test_constraint_note();
+  test_framed_constraint();
   test_cand_fallback();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();

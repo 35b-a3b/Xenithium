@@ -48,6 +48,7 @@
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/spec_cache.hpp"
+#include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/env.hpp"
@@ -718,6 +719,8 @@ struct Server::Impl final : core::EventSink {
   // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
   // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
   bool muse_answer_fallback = false;
+  std::shared_ptr<const text::MessageFrame> frame;  // Muse: its replies' message headers (a thinking chat's constraint follows them)
+  std::vector<int32_t> frame_prompt;                // the generation prompt they follow
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -784,6 +787,12 @@ struct Server::Impl final : core::EventSink {
       // Never infer an answer from prose in a framed self message.
       for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
         if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      const auto ids = [&](const char* header) { return text::encode_segment(tok, {.text = header, .special = true}); };
+      if (parser_markup.size() == 4)
+        frame = std::make_shared<const text::MessageFrame>(text::MessageFrame{.think = ids(" to=self<|message|>"), .answer = ids(" to=user<|message|>"),
+                                                                              .end = tok.token_id("<|eom|>"), .next = ids("<|start|>assistant to=user<|message|>"),
+                                                                              .vocab = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size()});
+      frame_prompt = ids("<|start|>assistant");
       muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
     }
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
@@ -2930,6 +2939,10 @@ struct Server::Impl final : core::EventSink {
         sp.constraint = c.spec;
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
+      // no </think> to wait for: the format is the answer message's, after the reasoning message
+      if (frame && chat && thinking && prompt.size() >= frame_prompt.size() &&
+          std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin()))
+        sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
