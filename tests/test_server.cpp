@@ -2010,28 +2010,6 @@ struct ForcingSpec final : core::ConstraintSpec {
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
 };
 
-// The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
-void test_unenforced_schema_rule() {
-  const auto rule = [](const char *text) {
-    json::Value s;
-    return json::parse(text, s) ? text::unenforced_schema_rule(s) : std::string("bad test schema");
-  };
-  int found = 0, total = 0;
-  for (const char *s : {R"({"not":{}})", R"({"if":{},"then":{}})", R"({"if":{},"else":{}})", R"({"allOf":[{},{}]})", R"({"properties":{"a":{"not":{}}}})", R"({"items":{"not":{}}})",
-                        R"({"prefixItems":[{},{"not":{}}]})", R"({"anyOf":[{},{"not":{}}]})", R"({"oneOf":[{"not":{}}]})", R"({"allOf":[{"not":{}}]})", R"({"additionalProperties":{"not":{}}})",
-                        R"({"patternProperties":{"^a":{"not":{}}}})", R"({"propertyNames":{"not":{}}})", R"({"$ref":"#/$defs/x","$defs":{"x":{"not":{}}}})",
-                        R"({"$ref":"#/$defs/a~1b","$defs":{"a/b":{"not":{}}}})", R"({"items":{"$ref":"#/anyThing/1"},"anyThing":[0,{"not":{}}]})", R"({"enum":[1],"not":{}})"})
-    ++total, found += !rule(s).empty();
-  expect(found == total, "schema rules that cannot be enforced are found (" + std::to_string(found) + " / " + std::to_string(total) + ")");
-  std::string wrong;
-  for (const char *s : {"true", "{}", R"({"if":{}})", R"({"then":{}})", R"({"allOf":[{"type":"string"}]})", R"({"properties":{"not":{"type":"string"},"if":{},"then":{}}})", R"({"const":{"not":1}})",
-                        R"({"enum":[{"not":1,"allOf":[1,2]}]})", R"({"type":"string","default":{"not":1}})", R"({"$defs":{"unused":{"not":{}}},"type":"string"})",
-                        R"({"$ref":"#"})", R"({"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"})", R"({"$ref":"#/nowhere/5"})", R"({"$ref":"http://x/y"})",
-                        R"({"type":"string","pattern":"^a$"})"})
-    if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
-  expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
-}
-
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
 // constraint_in_prompt: the system line naming the constraint (constraint_note / with_constraint_note)
@@ -4247,6 +4225,28 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
                 r1.masks_computed, cold, r1.masks_computed ? cold / r1.masks_computed : 0.0, warm, r2.masks_computed);
   }
   (void)computed;
+}
+
+// The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
+void test_unenforced_schema_rule() {
+  const auto rule = [](const char *text) {
+    json::Value s;
+    return json::parse(text, s) ? text::unenforced_schema_rule(s) : std::string("bad test schema");
+  };
+  int found = 0, total = 0;
+  for (const char *s : {R"({"not":{}})", R"({"if":{},"then":{}})", R"({"if":{},"else":{}})", R"({"allOf":[{},{}]})", R"({"properties":{"a":{"not":{}}}})", R"({"items":{"not":{}}})",
+                        R"({"prefixItems":[{},{"not":{}}]})", R"({"anyOf":[{},{"not":{}}]})", R"({"oneOf":[{"not":{}}]})", R"({"allOf":[{"not":{}}]})", R"({"additionalProperties":{"not":{}}})",
+                        R"({"patternProperties":{"^a":{"not":{}}}})", R"({"propertyNames":{"not":{}}})", R"({"$ref":"#/$defs/x","$defs":{"x":{"not":{}}}})",
+                        R"({"$ref":"#/$defs/a~1b","$defs":{"a/b":{"not":{}}}})", R"({"items":{"$ref":"#/anyThing/1"},"anyThing":[0,{"not":{}}]})", R"({"enum":[1],"not":{}})"})
+    ++total, found += !rule(s).empty();
+  expect(found == total, "schema rules that cannot be enforced are found (" + std::to_string(found) + " / " + std::to_string(total) + ")");
+  std::string wrong;
+  for (const char *s : {"true", "{}", R"({"if":{}})", R"({"then":{}})", R"({"allOf":[{"type":"string"}]})", R"({"properties":{"not":{"type":"string"},"if":{},"then":{}}})", R"({"const":{"not":1}})",
+                        R"({"enum":[{"not":1,"allOf":[1,2]}]})", R"({"type":"string","default":{"not":1}})", R"({"$defs":{"unused":{"not":{}}},"type":"string"})",
+                        R"({"$ref":"#"})", R"({"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"})", R"({"$ref":"#/nowhere/5"})", R"({"$ref":"http://x/y"})",
+                        R"({"type":"string","pattern":"^a$"})"})
+    if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
+  expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
 }
 
 // xgrammar (regex, EBNF / Lark grammars, structural tags, the JSON schemas the native grammar refuses): the same walks.
