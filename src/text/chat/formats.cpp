@@ -405,6 +405,17 @@ Value sequence_of(std::vector<Value> parts) {
   for (Value &p : parts) list.push(std::move(p));
   return elements("sequence", std::move(list));
 }
+Value any_of(std::vector<Value> forms) {
+  if (forms.size() == 1) return std::move(forms[0]);
+  Value list = Value::array();
+  for (Value &f : forms) list.push(std::move(f));
+  return elements("or", std::move(list));
+}
+Value star(Value content) {
+  Value v = typed("star");
+  v.set("content", std::move(content));
+  return v;
+}
 Value pattern(const char *regex) {
   Value v = typed("regex");
   v.set("pattern", Value::string(regex));
@@ -459,7 +470,7 @@ struct MuseForm {
       return any.arr.size() == 1 ? any.arr[0] : elements("or", std::move(any));
     }
     const std::vector<std::string> types = schema_types(&schema);
-    if (schema.get("$ref") ? false : std::ranges::find(types, "string") != types.end()) return muse_raw_parameter(begin, Value());
+    if (!schema.get("$ref") && std::ranges::find(types, "string") != types.end()) return muse_raw_parameter(begin, Value());
     Value typed_schema = schema, value = typed("json_schema");
     for (const char *defs : {"$defs", "definitions"})
       if (const Value *d = tool_schema.get(defs)) typed_schema.set(defs, *d);
@@ -477,49 +488,29 @@ struct MuseForm {
   }
 };
 
-// parallel_calls false: the reply ends with its first call.
+// The reply: (message or call, <|eom|><|start|>assistant)* and then a message or a call. parallel_calls false: calls only at
+// the end, so it ends with its first one.
 Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
-  const std::string start = "<|start|>assistant";
-  Value headers = Value::array(), first_calls = Value::array(), tags = Value::array();
-  for (const char *to : {"self", "commentary", "user"}) {
-    const std::string header = std::string(" to=") + to + "<|message|>";
-    headers.push(constant(header));
-    tags.push(tag_of(start + header, constant(""), ""));
-  }
+  std::vector<Value> calls;
   for (const Value &t : tools.arr) {
     const Value *f = t.get_object("function");
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name || name->empty() || name->find_first_of("<\r\n") != std::string::npos) return Value();  // a tool the headers could not name
     Value params;
     if (strict) params = strict_parameters(text::tool_arguments_schema(t), MuseForm{});
-    if (!params.is_object()) {
-      params = typed("star");
-      params.set("content", MuseForm{}.any("[^\"<>\\n]+\">"));
-    }
-    const std::string call = " to=" + *name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n";
-    first_calls.push(tag_of(call, params, "</atem:invoke>\n</atem:function_calls>"));
-    tags.push(tag_of(start + call, std::move(params), "</atem:invoke>\n</atem:function_calls>"));
+    if (!params.is_object()) params = star(MuseForm{}.any("[^\"<>\\n]+\">"));
+    calls.push_back(tag_of(" to=" + *name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n", std::move(params),
+                           "</atem:invoke>\n</atem:function_calls>"));
   }
-  if (first_calls.arr.empty()) return Value();
+  if (calls.empty()) return Value();
+  const Value call = any_of(std::move(calls)), next = constant("<|eom|><|start|>assistant");
+  Value body = typed("any_text"), excludes = Value::array();
+  for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
+  body.set("excludes", std::move(excludes));
+  const auto message = [&](const char *to) { return sequence_of({constant(std::string(" to=") + to + "<|message|>"), body}); };
   Value out = typed("structural_tag");
-  if (!parallel_calls) {
-    // (message <|eom|><|start|>assistant)* and then a message or a call. Not free text up to an optional call: its states
-    // pile up over a long message (a mask of 78 ms with 100 tools)
-    Value body = typed("any_text"), excludes = Value::array(), before = typed("star");
-    for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
-    body.set("excludes", std::move(excludes));
-    const Value message = sequence_of({elements("or", std::move(headers)), std::move(body)});
-    before.set("content", sequence_of({message, constant("<|eom|>" + start)}));
-    first_calls.arr.insert(first_calls.arr.begin(), message);
-    out.set("format", sequence_of({std::move(before), elements("or", std::move(first_calls))}));
-    return out;
-  }
-  for (Value &c : first_calls.arr) headers.push(std::move(c));
-  Value rest = typed("triggered_tags"), triggers = Value::array();
-  triggers.push(Value::string("<|start|>"));
-  rest.set("triggers", std::move(triggers));
-  rest.set("tags", std::move(tags));
-  out.set("format", sequence_of({elements("or", std::move(headers)), std::move(rest)}));
+  const Value said = any_of({message("self"), message("commentary"), message("user")}), either = any_of({said, call});
+  out.set("format", sequence_of({star(sequence_of({parallel_calls ? either : said, next})), either}));
   return out;
 }
 
