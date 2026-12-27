@@ -650,6 +650,8 @@ required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are o
 `guided_regex`, `guided_grammar`, `structured_outputs` regex / grammar and structural tags need a build with xgrammar
 (`-DXENITHIUM_XGRAMMAR=ON`); without it they answer 400. A client's format that fails mid-request ends the request with an
 error (500, or an error event in a stream).
+A schema with a rule neither grammar enforces (`not`, `if` with `then` / `else`, `allOf` with more than one schema) answers
+400; in a forced tool call's parameters the rule is dropped.
 A schema (`guided_json`, `structured_outputs` json) or a choice list wins over the other guided fields of its request; two
 of the other kinds without one answer 400. A grammar for xgrammar is at most 256 KiB, and one a client wrote compiles at
 a time: a request that waits 2 s for another's compile answers 503 with Retry-After. It is compiled in a

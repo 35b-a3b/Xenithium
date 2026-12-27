@@ -2010,6 +2010,28 @@ struct ForcingSpec final : core::ConstraintSpec {
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
 };
 
+// The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
+void test_unenforced_schema_rule() {
+  const auto rule = [](const char *text) {
+    json::Value s;
+    return json::parse(text, s) ? text::unenforced_schema_rule(s) : std::string("bad test schema");
+  };
+  int found = 0, total = 0;
+  for (const char *s : {R"({"not":{}})", R"({"if":{},"then":{}})", R"({"if":{},"else":{}})", R"({"allOf":[{},{}]})", R"({"properties":{"a":{"not":{}}}})", R"({"items":{"not":{}}})",
+                        R"({"prefixItems":[{},{"not":{}}]})", R"({"anyOf":[{},{"not":{}}]})", R"({"oneOf":[{"not":{}}]})", R"({"allOf":[{"not":{}}]})", R"({"additionalProperties":{"not":{}}})",
+                        R"({"patternProperties":{"^a":{"not":{}}}})", R"({"propertyNames":{"not":{}}})", R"({"$ref":"#/$defs/x","$defs":{"x":{"not":{}}}})",
+                        R"({"$ref":"#/$defs/a~1b","$defs":{"a/b":{"not":{}}}})", R"({"items":{"$ref":"#/anyThing/1"},"anyThing":[0,{"not":{}}]})", R"({"enum":[1],"not":{}})"})
+    ++total, found += !rule(s).empty();
+  expect(found == total, "schema rules that cannot be enforced are found (" + std::to_string(found) + " / " + std::to_string(total) + ")");
+  std::string wrong;
+  for (const char *s : {"true", "{}", R"({"if":{}})", R"({"then":{}})", R"({"allOf":[{"type":"string"}]})", R"({"properties":{"not":{"type":"string"},"if":{},"then":{}}})", R"({"const":{"not":1}})",
+                        R"({"enum":[{"not":1,"allOf":[1,2]}]})", R"({"type":"string","default":{"not":1}})", R"({"$defs":{"unused":{"not":{}}},"type":"string"})",
+                        R"({"$ref":"#"})", R"({"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"})", R"({"$ref":"#/nowhere/5"})", R"({"$ref":"http://x/y"})",
+                        R"({"type":"string","pattern":"^a$"})"})
+    if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
+  expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
+}
+
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
 // constraint_in_prompt: the system line naming the constraint (constraint_note / with_constraint_note)
@@ -6783,6 +6805,11 @@ void test_server(const std::string &tokdir) {
   }
   {
     int st = 0;
+    for (const char *s : {R"({"type":"object","properties":{"a":{"type":"integer"}},"if":{"required":["a"]},"then":{"required":["b"]}})", R"({"not":{"type":"string"}})",
+                          R"({"allOf":[{"type":"object"},{"type":"object","required":["b"]}]})"}) {  // rules xgrammar would drop
+      const std::string body = json::dump(post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st));
+      expect(st == 400 && body.find("cannot be enforced") != std::string::npos, std::string("server: a schema rule that cannot be enforced answers 400 (") + std::to_string(st) + ") " + s);
+    }
     // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
     // is built in, 400 with the reason otherwise
     const bool xg = text::xgrammar_available();
@@ -6926,6 +6953,14 @@ void test_server(const std::string &tokdir) {
     const std::string *args = fn ? fn->get_string("arguments") : nullptr;
     expect(st == 200 && fn && *fn->get_string("name") == "get_date" && args && !args->empty() && args->front() == '{',
            "server + batch engine: a named tool_choice -> that function, its arguments the guided JSON text, starting at \"{\" (" + (args ? *args : std::string("?")) + ")");
+    // a rule that cannot be enforced in a tool's parameters does not refuse the forced call (the same schema as a format: 400)
+    for (const char *choice : {"\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"get_any\"}}"}) {
+      post(r3.base + "/v1/chat/completions",
+           std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_any\",\"parameters\":"
+                       "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"not\":{\"required\":[\"b\"]}}}}],\"tool_choice\":") + choice + "}",
+           &st);
+      expect(st == (text::xgrammar_available() ? 200 : 400), std::string("server: a forced call of a tool with such a schema rule answers ") + std::to_string(st) + " (" + choice + ")");
+    }
     r3.srv->stop();
     r3.th.join();
     be.stop();
@@ -9554,6 +9589,7 @@ int main() {
   test_sampler_fast();
   test_batch_engine();
   test_cands();
+  test_unenforced_schema_rule();
   test_masked_cands();
   test_masked_trees();
   test_constraint_failure();

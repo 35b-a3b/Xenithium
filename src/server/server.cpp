@@ -2922,7 +2922,12 @@ struct Server::Impl final : core::EventSink {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
         SpecCache::Result c = constraint_for(s, raw_choice, after);
         // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
-        if (!c.spec && !raw_choice && text::xgrammar_available()) {
+        // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
+        // tool call goes on without the rule: the call is what the client asked for.
+        const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
+        if (!dropped.empty()) {
+          c.err = "the schema rule " + dropped + " cannot be enforced";
+        } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
           SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
           if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
           c = std::move(x);
