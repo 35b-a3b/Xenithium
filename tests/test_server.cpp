@@ -4530,6 +4530,27 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       }
     }
     expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+    // parallel_tool_calls false: the same messages, and the reply ends with its first call
+    const Case single[] = {{" to=user<|message|>Hi", true, true},
+                           {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},
+                           {C("write", two), true, true},
+                           {C("now", ""), true, true},
+                           {C("now", "") + next + C("write", two), false, false},
+                           {self + C("now", "") + next + C("now", ""), false, false},
+                           {C("now", "") + next + " to=user<|message|>ok", false, false},
+                           {self + C("bash", ""), false, false},
+                           {self + C("write", P("path", "a")), true, false}};
+    int one = 0;
+    why.clear();
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict)), -1, e);
+      for (const Case &c : single) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(c.text)) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++one;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
   }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";

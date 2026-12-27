@@ -477,12 +477,13 @@ struct MuseForm {
   }
 };
 
-Value muse_tool_grammar(const Value &tools, bool strict) {
+// parallel_calls false: the reply ends with its first call.
+Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
   const std::string start = "<|start|>assistant";
-  Value first = Value::array(), tags = Value::array();
+  Value headers = Value::array(), first_calls = Value::array(), tags = Value::array();
   for (const char *to : {"self", "commentary", "user"}) {
     const std::string header = std::string(" to=") + to + "<|message|>";
-    first.push(constant(header));
+    headers.push(constant(header));
     tags.push(tag_of(start + header, constant(""), ""));
   }
   for (const Value &t : tools.arr) {
@@ -496,15 +497,29 @@ Value muse_tool_grammar(const Value &tools, bool strict) {
       params.set("content", MuseForm{}.any("[^\"<>\\n]+\">"));
     }
     const std::string call = " to=" + *name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n";
-    first.push(tag_of(call, params, "</atem:invoke>\n</atem:function_calls>"));
+    first_calls.push(tag_of(call, params, "</atem:invoke>\n</atem:function_calls>"));
     tags.push(tag_of(start + call, std::move(params), "</atem:invoke>\n</atem:function_calls>"));
   }
-  if (tags.arr.size() == 3) return Value();
-  Value rest = typed("triggered_tags"), triggers = Value::array(), out = typed("structural_tag");
+  if (first_calls.arr.empty()) return Value();
+  Value out = typed("structural_tag");
+  if (!parallel_calls) {
+    // (message <|eom|><|start|>assistant)* and then a message or a call. Not free text up to an optional call: its states
+    // pile up over a long message (a mask of 78 ms with 100 tools)
+    Value body = typed("any_text"), excludes = Value::array(), before = typed("star");
+    for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
+    body.set("excludes", std::move(excludes));
+    const Value message = sequence_of({elements("or", std::move(headers)), std::move(body)});
+    before.set("content", sequence_of({message, constant("<|eom|>" + start)}));
+    first_calls.arr.insert(first_calls.arr.begin(), message);
+    out.set("format", sequence_of({std::move(before), elements("or", std::move(first_calls))}));
+    return out;
+  }
+  for (Value &c : first_calls.arr) headers.push(std::move(c));
+  Value rest = typed("triggered_tags"), triggers = Value::array();
   triggers.push(Value::string("<|start|>"));
   rest.set("triggers", std::move(triggers));
   rest.set("tags", std::move(tags));
-  out.set("format", sequence_of({elements("or", std::move(first)), std::move(rest)}));
+  out.set("format", sequence_of({elements("or", std::move(headers)), std::move(rest)}));
   return out;
 }
 
@@ -549,7 +564,7 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, strict);
+    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, parallel_calls, strict);
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
