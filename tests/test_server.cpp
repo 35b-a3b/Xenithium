@@ -2496,6 +2496,7 @@ void test_spec_cache() {
   });
   started.get_future().wait();
   const auto other = cache.get("other", Lane::single, good), same = cache.get("slow", Lane::single, good);
+  expect(cache.get("numbers", Lane::limits, good).spec == spec, "spec cache: a schema with number limits compiles beside a slow grammar");
   const bool open = cache.get("schema", Lane::open, good).spec == spec, cached = cache.get("a", Lane::single, good).spec == spec;
   release.set_value();
   slow.join();
