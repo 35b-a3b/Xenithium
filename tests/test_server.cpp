@@ -4551,6 +4551,54 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       }
     }
     expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
+    // a format beside the tools: reasoning, then the answer in the format, or calls and no answer
+    const std::string answer = " to=user<|message|>";
+    struct Either { std::string text; bool many, one; };
+    const Either either[] = {{answer + "{\"a\":1}", true, true},
+                             {self + answer + "{\"a\":1}", true, true},
+                             {self + C("write", two), true, true},
+                             {C("now", ""), true, true},
+                             {C("now", "") + next + C("write", two), true, false},
+                             {answer + "Hi", false, false},
+                             {answer, false, false},
+                             {self + answer + "{\"b\":1}", false, false},
+                             {C("now", "") + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look." + next + C("now", ""), true, true},
+                             {self + " to=commentary<|message|>I look." + next + self + C("write", two), true, true},
+                             {" to=commentary<|message|>I look." + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look.", false, false},
+                             {self, false, false}};
+    // the answer's header ends in one token, <|message|>; this vocabulary has <|im_start|> in its place
+    const int32_t message = tok.token_id("<|im_start|>");
+    const auto mapped = [](std::string x) {
+      for (size_t at; (at = x.find("<|message|>")) != std::string::npos;) x.replace(at, 11, "<|im_start|>");
+      return x;
+    };
+    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message}, e);
+    int kept = 0;
+    why.clear();
+    const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
+    for (const bool many : {true, false}) {
+      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false))), -1, e);
+      if (!inner || !reply) break;
+      const auto spec = text::answer_or_calls_constraint(inner, reply, message, eos);
+      for (const Either &c : either) {
+        auto w = spec->start();
+        bool good = true;
+        for (const int32_t t : tok.encode(mapped(c.text))) {
+          auto twin = w->clone();
+          good = good && twin && core::mask_allows(w->allowed(), t) && twin->try_accept(t);
+          if (!good) break;
+          w->accept(t);
+          const uint64_t *m1 = w->allowed(), *m2 = twin->allowed();
+          for (size_t k = 0; good && k < static_cast<size_t>((vocab + 63) / 64); ++k) good = !m1 == !m2 && (!m1 || m1[k] == m2[k]);
+        }
+        good = good && !w->failed() && core::mask_allows(w->allowed(), eos);
+        if (good == (many ? c.many : c.one)) ++kept;
+        else why += (many ? " [many " : " [one ") + c.text.substr(0, 70) + "]";
+      }
+    }
+    expect(kept == 2 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools: " + std::to_string(kept) + "/" + std::to_string(2 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
   }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";

@@ -212,6 +212,10 @@ answer stay literal. With tools offered and `tool_choice=auto`, the URL question
 raw `<atem:function_calls>` markup in chat now returns a `WebFetch` call; after the tool result is
 sent back, Muse produces the normal written answer.
 
+A request with tools (`tool_choice=auto`) and a format of its own (`response_format`, `guided_*`) may still call tools: the
+reply is either calls or an answer in the format, never both (a build with xgrammar). The other chat formats hold the whole
+reply to the format, so such a request cannot call a tool there.
+
 ## Benchmark
 
 `xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,

@@ -477,8 +477,10 @@ struct MuseForm {
   }
 };
 
-// parallel_calls false: the reply ends with its first call.
-Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
+// parallel_calls false: the reply ends with its first call. to_answer: reasoning and then calls, or the header of the
+// answer to the user, where this grammar ends; no answer after calls. Commentary only where a call follows: before the answer it
+// would be content outside the format, and without it a model that announces its calls answers instead.
+Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bool to_answer = false) {
   const std::string start = "<|start|>assistant";
   Value headers = Value::array(), first_calls = Value::array(), tags = Value::array();
   for (const char *to : {"self", "commentary", "user"}) {
@@ -502,14 +504,32 @@ Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
   }
   if (first_calls.arr.empty()) return Value();
   Value out = typed("structural_tag");
-  if (!parallel_calls) {
+  if (!parallel_calls || to_answer) {
     // (message <|eom|><|start|>assistant)* and then a message or a call. Not free text up to an optional call: its states
     // pile up over a long message (a mask of 78 ms with 100 tools)
     Value body = typed("any_text"), excludes = Value::array(), before = typed("star");
     for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
     body.set("excludes", std::move(excludes));
+    const Value next = constant("<|eom|>" + start);
+    if (to_answer) {
+      before.set("content", sequence_of({constant(" to=self<|message|>"), body, next}));
+      Value told = typed("optional");
+      told.set("content", sequence_of({constant(" to=commentary<|message|>"), std::move(body), next, before}));
+      Value calls = elements("or", std::move(first_calls));
+      if (parallel_calls) {
+        Value more = typed("star");
+        more.set("content", sequence_of({next, calls}));
+        calls = sequence_of({std::move(calls), std::move(more)});
+      }
+      calls = sequence_of({std::move(told), std::move(calls)});
+      Value last = Value::array();
+      last.push(constant(" to=user<|message|>"));
+      last.push(std::move(calls));
+      out.set("format", sequence_of({std::move(before), elements("or", std::move(last))}));
+      return out;
+    }
     const Value message = sequence_of({elements("or", std::move(headers)), std::move(body)});
-    before.set("content", sequence_of({message, constant("<|eom|>" + start)}));
+    before.set("content", sequence_of({message, next}));
     first_calls.arr.insert(first_calls.arr.begin(), message);
     out.set("format", sequence_of({std::move(before), elements("or", std::move(first_calls))}));
     return out;
@@ -566,6 +586,9 @@ class Qwen3Chat final : public text::ChatFormat {
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, parallel_calls, strict);
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
+  }
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, true) : Value();
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
@@ -1070,6 +1093,9 @@ class JinjaChat final : public text::ChatFormat {
   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return base_->tool_call_grammar(tools, parallel_calls, strict);
+  }
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return base_->calls_or_answer_grammar(tools, parallel_calls, strict);
   }
 
  private:

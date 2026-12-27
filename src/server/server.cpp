@@ -2511,6 +2511,7 @@ struct Server::Impl final : core::EventSink {
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
     XgRequest xg;
+    std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
@@ -2825,7 +2826,7 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
-      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is well-formed
         // (syntax), or also one of the offered tools with its parameters' names and types (strict)
         // (ChatFormat::tool_call_grammar); text and reasoning stay free
@@ -2836,7 +2837,10 @@ struct Server::Impl final : core::EventSink {
             level = tg->str == "off" ? 0 : tg->str == "syntax" ? 1 : 2;
           else return send_error({400, "tool_grammar is \"off\", \"syntax\", \"strict\", true (strict) or false (off)", "BadRequestError", "tool_grammar"});
         }
-        if (level > 0)
+        if (constrained || xg.on) {  // a client's own structural tag says itself where calls go
+          if (frame && !(xg.on && xg.kind == text::XgrammarKind::structural_tag))
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, level == 2); tag.is_object()) calls_or_answer = json::dump(tag);
+        } else if (level > 0) {
           if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
@@ -2846,6 +2850,7 @@ struct Server::Impl final : core::EventSink {
             xg.client_text = level == 2 || frame;  // the offered tools' schemas (Muse: their names); else one fixed text
             constrained = true;
           }
+        }
       }
     } else {
       const Value* pv = r.get("prompt");
@@ -2944,7 +2949,13 @@ struct Server::Impl final : core::EventSink {
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
       // no </think> to wait for: the format is the answer message's, after the reasoning message
-      if (framed && thinking && !headers)
+      bool either = false;
+      if (framed && !calls_or_answer.empty() && sp.constraint && !cfg.eos_ids.empty()) {
+        const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
+        if (c.busy) return refuse(c, "tools");
+        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, tok.token_id("<|message|>"), cfg.eos_ids.front());
+      }
+      if (framed && thinking && !headers && !either)
         sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
     }
     bool& echo = p.echo;
