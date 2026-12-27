@@ -4548,6 +4548,37 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       const auto w = spec ? text::walk_xgrammar(*spec, ids) : text::XgrammarWalk{};
       expect(spec && w.first_rejected == static_cast<int>(n), label + ": Muse, a marker spelled out in ordinary tokens is refused (at " + std::to_string(w.first_rejected) + " of " + std::to_string(n) + ")");
     }
+    {  // the rules of a string: null among the choices, a length, a pattern tied to both ends (others are not enforced)
+      struct Rule { const char *schema; std::vector<const char *> good, bad; };
+      const Rule rules[] = {{R"({"type":["string","null"],"enum":["red",null]})", {"red", "null"}, {"blue", "", "redd"}},
+                            {R"({"type":"string","maxLength":4})", {"", "a", "a<b>", "\u00e4\u00f6\u00fc\u4e16", "</b>"}, {"abcde", "\u00e4\u00f6\u00fc\u4e16x"}},
+                            {R"({"type":"string","minLength":2,"maxLength":2})", {"DE", "\U0001F600\U0001F600"}, {"D", "DEU", ""}},
+                            {R"({"type":"string","maxLength":5})", {"abcde", "abcdef"}, {}},
+                            {R"({"type":"string","pattern":"^.{1,200}$"})", {"", "x"}, {}},
+                            {R"({"type":"string","maxLength":100000})", {"abc", "see <atem:invoke name=\"x\"> there"}, {}},
+                            {R"({"type":"string","pattern":"^[A-Z]{2}-\\d+$"})", {"AB-1", "XY-2024"}, {"ab-1", "AB-", "AB-1x", "xAB-1"}},
+                            {R"({"type":"string","pattern":"^(?:a|b)\\$$"})", {"a$", "b$"}, {"a", "c$"}},
+                            {R"({"type":"string","pattern":"[0-9]"})", {"room 5", "none"}, {}},
+                            {R"({"type":"string","pattern":"^a|b$"})", {"ax", "xb"}, {}},
+                            {R"({"type":"string","pattern":"^(?=.*x)[a-z]+$"})", {"axb", "ab"}, {}},
+                            {R"({"type":"string","pattern":"^\\bab\\b$"})", {"ab", "cd"}, {}},
+                            {R"({"type":"string","pattern":"^ab\\$"})", {"xab$", "ab$"}, {}}};
+      int good = 0, all = 0;
+      why.clear();
+      for (const Rule &r : rules) {
+        json::Value one;
+        json::parse(std::string(R"([{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"s":)") + r.schema + R"(},"required":["s"]}}}])", one);
+        const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(one, false, true))), -1, e);
+        for (const bool fits : {true, false})
+          for (const char *v : fits ? r.good : r.bad) {
+            const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(C("t", P("s", v))))) : text::XgrammarWalk{};
+            ++all;
+            if (spec && (w.first_rejected < 0 && w.complete) == fits) ++good;
+            else why += std::string(" [") + r.schema + " " + v + "]";
+          }
+      }
+      expect(good == all, label + ": Muse, the rules of a string: " + std::to_string(good) + "/" + std::to_string(all) + " values judged right" + why + " [" + e + "]");
+    }
     // parallel_tool_calls false: the same messages, and the reply ends with its first call
     const Case single[] = {{" to=user<|message|>Hi", true, true},
                            {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},

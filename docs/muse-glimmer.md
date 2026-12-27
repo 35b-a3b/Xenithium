@@ -218,8 +218,8 @@ reply to the format, so such a request cannot call a tool there.
 
 `tool_choice: "required"` with thinking off: Muse writes its own calls instead of a JSON list of them (a build with
 xgrammar), and a commentary before them arrives as `content`. Names, types, required parameters, `enum` and number limits
-hold. These rules of a tool's schema do not: `pattern`, `maxLength`, `not`, `minProperties`, and an `enum` that includes
-null. With thinking on, and for a named tool, the call is JSON held to the schema.
+hold, and so do a `maxLength` up to 4 and a `pattern` from `^` to `$` (no lookaround, no count above 64). A longer
+`maxLength` and other patterns do not. With thinking on, and for a named tool, the call is JSON held to the schema.
 
 ## Benchmark
 

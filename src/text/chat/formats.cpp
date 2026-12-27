@@ -4,6 +4,7 @@
 // parser: the reasoning + tool-call parsers of a non-streaming response (parser_*.cpp).
 // tests/data/chat_golden*.json hold the cases of every rule; comments say why a rule exists, the goldens say that it
 // holds.
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <iterator>
@@ -466,16 +467,68 @@ Value muse_raw_parameter(const std::string &begin, const Value &name) {
   return elements("or", std::move(forms));
 }
 
+// `pattern` for a whole value, or empty when it is not enforced: JSON Schema finds a pattern anywhere in the text, the
+// grammar matches all of it, so only one tied to both ends; and only syntax that means the same in both.
+std::string whole_value_pattern(const std::string &p) {
+  if (p.size() < 3 || p.size() > 256 || p.front() != '^' || p.back() != '$') return {};
+  int depth = 0;
+  bool set = false;
+  for (size_t i = 1; i + 1 < p.size(); ++i) {
+    const char c = p[i];
+    if (c < 0x20 || c > 0x7e) return {};
+    if (c == '\\') {
+      if (++i + 1 >= p.size()) return {};  // the last "$" is a character
+      if (std::isalnum(static_cast<unsigned char>(p[i])) && !std::strchr("dDwWsSnrt", p[i])) return {};
+    } else if (set) {
+      set = c != ']';
+    } else if (c == '[') {
+      set = true;
+    } else if (c == '(') {
+      if (p[i + 1] == '?' && p[i + 2] != ':') return {};
+      ++depth;
+    } else if (c == ')') {
+      --depth;
+    } else if (c == '{') {  // a high count compiles for a second and more
+      int count = 0;
+      for (; i + 1 < p.size() && p[i] != '}'; ++i) {
+        count = std::isdigit(static_cast<unsigned char>(p[i])) ? count * 10 + (p[i] - '0') : 0;
+        if (count > 64) return {};
+      }
+    } else if (c == '^' || c == '$' || (c == '|' && depth == 0)) {  // "^a|b$" is not tied to both ends
+      return {};
+    }
+  }
+  return depth == 0 && !set ? p : std::string();
+}
+
+// A string's `pattern`, or its length up to 4 characters (codes): the masks near a higher limit take 20 ms and more. Null:
+// no rule on the text, or one that is not enforced.
+Value muse_limited_text(const Value &schema) {
+  constexpr int kMostChars = 4;
+  if (const std::string *p = schema.get_string("pattern")) {
+    const std::string whole = whole_value_pattern(*p);
+    return whole.empty() ? Value() : pattern(whole.c_str());
+  }
+  const Value *most = schema.get("maxLength"), *least = schema.get("minLength");
+  if (!most || !most->is_int() || most->num < 0 || most->num > kMostChars) return Value();
+  const int to = static_cast<int>(most->num), from = least && least->is_int() && least->num > 0 && least->num <= to ? static_cast<int>(least->num) : 0;
+  return pattern(("[\\s\\S]{" + std::to_string(from) + "," + std::to_string(to) + "}").c_str());
+}
+
 struct MuseForm {
   Value one(const std::string &name, const Value &schema, const Value &tool_schema) const {
     const std::string begin = "<atem:parameter name=\"" + muse_attribute(name) + "\">";
-    if (const Value *en = schema.get_array("enum"); en && !en->arr.empty() && std::ranges::all_of(en->arr, [](const Value &x) { return x.is_string(); })) {
+    if (const Value *en = schema.get_array("enum"); en && !en->arr.empty() && std::ranges::all_of(en->arr, [](const Value &x) { return x.is_string() || x.is_null(); })) {
       Value any = Value::array();
-      for (const Value &x : en->arr) any.push(constant(begin + x.str + "</atem:parameter>\n"));
+      for (const Value &x : en->arr) any.push(constant(begin + (x.is_null() ? "null" : x.str) + "</atem:parameter>\n"));
       return any.arr.size() == 1 ? any.arr[0] : elements("or", std::move(any));
     }
     const std::vector<std::string> types = schema_types(&schema);
-    if (!schema.get("$ref") && std::ranges::find(types, "string") != types.end()) return muse_raw_parameter(begin, Value());
+    if (!schema.get("$ref") && std::ranges::find(types, "string") != types.end()) {
+      if (types.size() == 1)
+        if (Value text = muse_limited_text(schema); text.is_object()) return tag_of(begin, std::move(text), "</atem:parameter>\n");
+      return muse_raw_parameter(begin, Value());
+    }
     Value typed_schema = schema, value = typed("json_schema");
     for (const char *defs : {"$defs", "definitions"})
       if (const Value *d = tool_schema.get(defs)) typed_schema.set(defs, *d);
