@@ -494,7 +494,7 @@ struct MuseForm {
 };
 
 // The reply: (message or call, <|eom|><|start|>assistant)* and then a message or a call. parallel_calls false: calls only at
-// the end, so it ends with its first one. to_answer: reasoning and then calls, or the header of the answer to the user,
+// the end, so it ends with its first one. to_answer: reasoning and then calls (more of it between them), or the header of the answer to the user,
 // where this grammar ends; no answer after calls. Commentary only where a call follows: before the answer it would be
 // content outside the format, and without it a model that announces its calls answers instead.
 Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bool to_answer = false) {
@@ -520,7 +520,7 @@ Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bo
     const Value thoughts = star(sequence_of({message("self"), next}));
     Value told = typed("optional");
     told.set("content", sequence_of({message("commentary"), next, thoughts}));
-    const Value more = parallel_calls ? star(sequence_of({next, call})) : constant("");
+    const Value more = parallel_calls ? star(sequence_of({next, thoughts, call})) : constant("");
     out.set("format", sequence_of({thoughts, any_of({sequence_of({constant(" to=user"), marker("<|message|>")}), sequence_of({std::move(told), call, more})})}));
   } else {
     const Value said = any_of({message("self"), message("commentary"), message("user")}), either = any_of({said, call});
