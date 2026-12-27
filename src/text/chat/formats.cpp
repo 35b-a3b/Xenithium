@@ -400,6 +400,11 @@ Value constant(std::string text) {
   v.set("value", Value::string(std::move(text)));
   return v;
 }
+Value marker(const char *token) {  // the special token itself, never its spelling in ordinary ones
+  Value v = typed("token");
+  v.set("token", Value::string(token));
+  return v;
+}
 Value sequence_of(std::vector<Value> parts) {
   Value list = Value::array();
   for (Value &p : parts) list.push(std::move(p));
@@ -501,22 +506,22 @@ Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bo
     Value params;
     if (strict) params = strict_parameters(text::tool_arguments_schema(t), MuseForm{});
     if (!params.is_object()) params = star(MuseForm{}.any("[^\"<>\\n]+\">"));
-    calls.push_back(tag_of(" to=" + *name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n", std::move(params),
-                           "</atem:invoke>\n</atem:function_calls>"));
+    calls.push_back(sequence_of({constant(" to=" + *name), marker("<|message|>"),
+                                 tag_of("<atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n", std::move(params), "</atem:invoke>\n</atem:function_calls>")}));
   }
   if (calls.empty()) return Value();
-  const Value call = any_of(std::move(calls)), next = constant("<|eom|><|start|>assistant");
+  const Value call = any_of(std::move(calls)), next = sequence_of({marker("<|eom|>"), marker("<|start|>"), constant("assistant")});
   Value body = typed("any_text"), excludes = Value::array();
   for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
   body.set("excludes", std::move(excludes));
-  const auto message = [&](const char *to) { return sequence_of({constant(std::string(" to=") + to + "<|message|>"), body}); };
+  const auto message = [&](const char *to) { return sequence_of({constant(std::string(" to=") + to), marker("<|message|>"), body}); };
   Value out = typed("structural_tag");
   if (to_answer) {
     const Value thoughts = star(sequence_of({message("self"), next}));
     Value told = typed("optional");
     told.set("content", sequence_of({message("commentary"), next, thoughts}));
     const Value more = parallel_calls ? star(sequence_of({next, call})) : constant("");
-    out.set("format", sequence_of({thoughts, any_of({constant(" to=user<|message|>"), sequence_of({std::move(told), call, more})})}));
+    out.set("format", sequence_of({thoughts, any_of({sequence_of({constant(" to=user"), marker("<|message|>")}), sequence_of({std::move(told), call, more})})}));
   } else {
     const Value said = any_of({message("self"), message("commentary"), message("user")}), either = any_of({said, call});
     out.set("format", sequence_of({star(sequence_of({parallel_calls ? either : said, next})), either}));

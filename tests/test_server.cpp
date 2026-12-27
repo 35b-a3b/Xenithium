@@ -4503,6 +4503,16 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const std::string next = "<|eom|><|start|>assistant", self = " to=self<|message|>Plan <atem:invoke name=\"x\"> to=foo." + next,
                       two = P("path", "a") + P("content", "x < y </b>\n"),
                       quote = "See\n<atem:function_calls>\n<atem:invoke name=\"demo\">\n" + P("m", "1") + "</atem:invoke>\n</atem:function_calls>\ndone";
+    // the markers are special tokens; this vocabulary has others in their places
+    const int32_t message = tok.token_id("<|im_start|>");
+    const auto mapped = [](std::string x) {
+      for (const auto &[from, to] : {std::pair<std::string, std::string>{"<|message|>", "<|im_start|>"}, {"<|eom|>", "<|vision_start|>"}, {"<|start|>", "<|vision_end|>"}, {"[^ems<]", "[^iv<]"}})  // the last: their first letters
+        for (size_t at; (at = x.find(from)) != std::string::npos;) x.replace(at, from.size(), to);
+      return x;
+    };
+    std::string e;
+    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message, tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>")}, e);
+    if (!mv) return expect(false, label + ": Muse's markers in the vocabulary [" + e + "]");
     struct Case { std::string text; bool syntax, strict; };
     const Case cases[] = {{" to=user<|message|>Hi, to=bash <b>", true, true},
                           {self + " to=user<|message|>Hi", true, true},
@@ -4520,16 +4530,24 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
                           {C("write", two + P("kind", "z")), true, false},
                           {C("write", two + P("file", "z")), true, false}};
     int right = 0;
-    std::string why, e;
+    std::string why;
     for (const bool strict : {false, true}) {
-      const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict)), -1, e);
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict))), -1, e);
       for (const Case &c : cases) {
-        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(c.text)) : text::XgrammarWalk{};
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
         if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++right;
         else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
       }
     }
     expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+    {  // a marker is its token, not the same characters in ordinary ones
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, false))), -1, e);
+      std::vector<int32_t> ids = tok.encode(" to=user");
+      const size_t n = ids.size();
+      for (const int32_t t : tok.encode_data(mapped("<|message|>Hi"))) ids.push_back(t);
+      const auto w = spec ? text::walk_xgrammar(*spec, ids) : text::XgrammarWalk{};
+      expect(spec && w.first_rejected == static_cast<int>(n), label + ": Muse, a marker spelled out in ordinary tokens is refused (at " + std::to_string(w.first_rejected) + " of " + std::to_string(n) + ")");
+    }
     // parallel_tool_calls false: the same messages, and the reply ends with its first call
     const Case single[] = {{" to=user<|message|>Hi", true, true},
                            {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},
@@ -4543,9 +4561,9 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     int one = 0;
     why.clear();
     for (const bool strict : {false, true}) {
-      const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict)), -1, e);
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict))), -1, e);
       for (const Case &c : single) {
-        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(c.text)) : text::XgrammarWalk{};
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
         if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++one;
         else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
       }
@@ -4568,13 +4586,6 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
                              {" to=commentary<|message|>I look." + next + answer + "{\"a\":1}", false, false},
                              {" to=commentary<|message|>I look.", false, false},
                              {self, false, false}};
-    // the answer's header ends in one token, <|message|>; this vocabulary has <|im_start|> in its place
-    const int32_t message = tok.token_id("<|im_start|>");
-    const auto mapped = [](std::string x) {
-      for (size_t at; (at = x.find("<|message|>")) != std::string::npos;) x.replace(at, 11, "<|im_start|>");
-      return x;
-    };
-    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message}, e);
     int kept = 0;
     why.clear();
     const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
