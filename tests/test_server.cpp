@@ -4247,6 +4247,16 @@ void test_unenforced_schema_rule() {
                         R"({"type":"string","pattern":"^a$"})"})
     if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
   expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
+  wrong.clear();
+  for (const auto &[text, want] : {std::pair<const char *, bool>{R"({"type":"integer","minimum":1})", true}, {R"({"type":"number","exclusiveMaximum":1.5})", true},
+                                   {R"({"type":["integer","null"],"maximum":3})", true}, {R"({"type":"array","items":{"type":"object","properties":{"n":{"type":"integer","maximum":9}}}})", true},
+                                   {R"({"anyOf":[{"type":"string"},{"type":"integer","minimum":0}]})", true}, {R"({"$ref":"#/$defs/p","$defs":{"p":{"type":"number","minimum":0}}})", true},
+                                   {R"({"type":"integer"})", false}, {R"({"type":"string","minimum":1})", false}, {R"({"type":"object","properties":{"minimum":{"type":"integer"}}})", false},
+                                   {R"({"$defs":{"p":{"type":"number","minimum":0}},"type":"number"})", false}, {R"({"type":"integer","enum":[1,2],"minimum":1})", false}}) {
+    json::Value s;
+    if (!json::parse(text, s) || text::has_number_limits(s) != want) wrong += std::string(" ") + text;
+  }
+  expect(wrong.empty(), "schemas that limit a number are found" + wrong);
 }
 
 // xgrammar (regex, EBNF / Lark grammars, structural tags, the JSON schemas the native grammar refuses): the same walks.
@@ -4484,6 +4494,32 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const bool r2 = !text::compile_xgrammar_constraint(*xv, K::grammar, "root ::= (", -1, e2);
     const bool r3 = !text::compile_xgrammar_constraint(*xv, K::structural_tag, "not json", -1, e3);
     expect(r1 && r2 && r3 && !e1.empty() && !e2.empty() && !e3.empty(), label + ": invalid regex / grammar / structural tag -> an error message (" + e1 + " | " + e2 + " | " + e3 + ")");
+  }
+  {  // the limits of a number: every document judged as the schema says (has_number_limits sends these to xgrammar)
+    int judged = 0, bad = 0;
+    std::string why, e;
+    const auto check = [&](const std::string &schema, const std::string &doc, bool valid) {
+      static std::map<std::string, std::shared_ptr<const core::ConstraintSpec>> kept;
+      auto &spec = kept[label + schema];
+      if (!spec) spec = text::compile_xgrammar_constraint(*xv, K::json_schema, schema, -1, e);
+      const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(doc)) : text::XgrammarWalk{};
+      ++judged;
+      if ((spec && w.first_rejected < 0 && w.complete) != valid && ++bad <= 6) why += " [" + schema + " " + doc + "]";
+    };
+    for (const auto &[lo, hi] : {std::pair<int, int>{0, 100}, {1, 10}, {-7, 23}, {-120, -8}, {95, 1005}, {5, 5}})
+      for (int v = lo - 130; v <= hi + 130; ++v) {
+        const std::string L = std::to_string(lo), H = std::to_string(hi), d = std::to_string(v);
+        check("{\"type\":\"integer\",\"minimum\":" + L + ",\"maximum\":" + H + "}", d, v >= lo && v <= hi);
+        check("{\"type\":\"integer\",\"minimum\":" + L + "}", d, v >= lo);
+        check("{\"type\":\"integer\",\"exclusiveMaximum\":" + H + "}", d, v < hi);
+      }
+    for (int v = -300; v <= 300; ++v) {  // hundredths
+      char d[16];
+      std::snprintf(d, sizeof d, "%.2f", v / 100.0);
+      if (v != 0) check(R"({"type":"number","minimum":-0.5,"maximum":1.25})", d, v >= -50 && v <= 125);
+      if (v != 0) check(R"({"type":"number","exclusiveMinimum":0,"maximum":1})", d, v > 0 && v <= 100);
+    }
+    expect(bad == 0, label + ": limits of numbers: " + std::to_string(judged - bad) + "/" + std::to_string(judged) + " documents judged right" + why + " [" + e + "]");
   }
   {  // free until </think>, then constrained
     const int32_t think_end = tok.token_id("</think>");
@@ -6809,6 +6845,10 @@ void test_server(const std::string &tokdir) {
                           R"({"allOf":[{"type":"object"},{"type":"object","required":["b"]}]})"}) {  // rules xgrammar would drop
       const std::string body = json::dump(post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st));
       expect(st == 400 && body.find("cannot be enforced") != std::string::npos, std::string("server: a schema rule that cannot be enforced answers 400 (") + std::to_string(st) + ") " + s);
+    }
+    for (const auto &[s, with] : {std::pair<const char *, int>{R"({"type":"integer","minimum":1,"maximum":10})", 200}, {R"({"type":"integer","minimum":10,"maximum":1})", 400}}) {
+      post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st);
+      expect(st == (text::xgrammar_available() ? with : 200), std::string("server: a schema that limits a number answers ") + std::to_string(st) + " " + s);
     }
     // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
     // is built in, 400 with the reason otherwise

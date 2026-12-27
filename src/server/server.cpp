@@ -2920,7 +2920,9 @@ struct Server::Impl final : core::EventSink {
         }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-        SpecCache::Result c = constraint_for(s, raw_choice, after);
+        // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
+        const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
+        SpecCache::Result c = limits ? SpecCache::Result{.spec = nullptr, .err = "number limits"} : constraint_for(s, raw_choice, after);
         // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
         // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
         // tool call goes on without the rule: the call is what the client asked for.
@@ -2931,6 +2933,7 @@ struct Server::Impl final : core::EventSink {
           SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
           if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
           c = std::move(x);
+          if (limits && !c.spec && !c.busy && forced != 0) c = constraint_for(s, raw_choice, after);  // the call, without the limits
         }
         sp.constraint = c.spec;
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
