@@ -494,10 +494,13 @@ struct MuseForm {
 };
 
 // The reply: (message or call, <|eom|><|start|>assistant)* and then a message or a call. parallel_calls false: calls only at
-// the end, so it ends with its first one. to_answer: reasoning and then calls (more of it between them), or the header of the answer to the user,
-// where this grammar ends; no answer after calls. Commentary only where a call follows: before the answer it would be
-// content outside the format, and without it a model that announces its calls answers instead.
-Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bool to_answer = false) {
+// the end, so it ends with its first one.
+// to_answer: reasoning and then calls (more of it between them), or the header of the answer to the user, where this
+// grammar ends; no answer after calls. Commentary only where a call follows: before the answer it would be content outside
+// the format, and without it a model that announces its calls answers instead, or calls the wrong tool.
+// calls: as to_answer, without the answer.
+enum class MuseReply { free, to_answer, calls };
+Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, MuseReply reply) {
   std::vector<Value> calls;
   for (const Value &t : tools.arr) {
     const Value *f = t.get_object("function");
@@ -516,12 +519,14 @@ Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, bo
   body.set("excludes", std::move(excludes));
   const auto message = [&](const char *to) { return sequence_of({constant(std::string(" to=") + to), marker("<|message|>"), body}); };
   Value out = typed("structural_tag");
-  if (to_answer) {
+  if (reply != MuseReply::free) {
     const Value thoughts = star(sequence_of({message("self"), next}));
     Value told = typed("optional");
     told.set("content", sequence_of({message("commentary"), next, thoughts}));
     const Value more = parallel_calls ? star(sequence_of({next, thoughts, call})) : constant("");
-    out.set("format", sequence_of({thoughts, any_of({sequence_of({constant(" to=user"), marker("<|message|>")}), sequence_of({std::move(told), call, more})})}));
+    std::vector<Value> ends = {sequence_of({std::move(told), call, more})};
+    if (reply == MuseReply::to_answer) ends.push_back(sequence_of({constant(" to=user"), marker("<|message|>")}));
+    out.set("format", sequence_of({thoughts, any_of(std::move(ends))}));
   } else {
     const Value said = any_of({message("self"), message("commentary"), message("user")}), either = any_of({said, call});
     out.set("format", sequence_of({star(sequence_of({parallel_calls ? either : said, next})), either}));
@@ -570,11 +575,11 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, parallel_calls, strict);
+    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, parallel_calls, strict, MuseReply::free);
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
   }
-  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, true) : Value();
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
+    return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, answer ? MuseReply::to_answer : MuseReply::calls) : Value();
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
@@ -1080,8 +1085,8 @@ class JinjaChat final : public text::ChatFormat {
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return base_->tool_call_grammar(tools, parallel_calls, strict);
   }
-  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    return base_->calls_or_answer_grammar(tools, parallel_calls, strict);
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
+    return base_->calls_or_answer_grammar(tools, parallel_calls, strict, answer);
   }
 
  private:

@@ -4571,7 +4571,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
     // a format beside the tools: reasoning, then the answer in the format, or calls and no answer
     const std::string answer = " to=user<|message|>";
-    struct Either { std::string text; bool many, one; };
+    struct Either { std::string text; bool many, one; };  // answers: right only where one is allowed
     const Either either[] = {{answer + "{\"a\":1}", true, true},
                              {self + answer + "{\"a\":1}", true, true},
                              {self + C("write", two), true, true},
@@ -4591,8 +4591,8 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     int kept = 0;
     why.clear();
     const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
-    for (const bool many : {true, false}) {
-      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false))), -1, e);
+    for (const auto [many, may_answer] : {std::pair{true, true}, {false, true}, {true, false}, {false, false}}) {  // no answer: tool_choice required
+      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false, may_answer))), -1, e);
       if (!inner || !reply) break;
       const auto spec = text::answer_or_calls_constraint(inner, reply, message, eos);
       for (const Either &c : either) {
@@ -4607,11 +4607,11 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
           for (size_t k = 0; good && k < static_cast<size_t>((vocab + 63) / 64); ++k) good = !m1 == !m2 && (!m1 || m1[k] == m2[k]);
         }
         good = good && !w->failed() && core::mask_allows(w->allowed(), eos);
-        if (good == (many ? c.many : c.one)) ++kept;
-        else why += (many ? " [many " : " [one ") + c.text.substr(0, 70) + "]";
+        if (good == ((many ? c.many : c.one) && (may_answer || c.text.find(answer) == std::string::npos))) ++kept;
+        else why += std::string(many ? " [many " : " [one ") + (may_answer ? "" : "required ") + c.text.substr(0, 70) + "]";
       }
     }
-    expect(kept == 2 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools: " + std::to_string(kept) + "/" + std::to_string(2 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
+    expect(kept == 4 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools, or a call required: " + std::to_string(kept) + "/" + std::to_string(4 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
   }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";

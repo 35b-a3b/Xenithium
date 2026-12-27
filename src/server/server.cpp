@@ -2511,6 +2511,7 @@ struct Server::Impl final : core::EventSink {
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
     XgRequest xg;
+    std::string calls_only;       // tool_choice required in the chat format's own calls (the JSON when that has no grammar in time)
     std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
@@ -2823,6 +2824,10 @@ struct Server::Impl final : core::EventSink {
           s.set("items", items);
           if (!defs.obj.empty()) s.set("$defs", defs);
           constraint_schema = s;
+          // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
+          // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
+          if (frame && !thinking && text::xgrammar_available())
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, true, false); tag.is_object()) calls_only = json::dump(tag);
         }
         constrained = true;
         raw_choice = false;
@@ -2839,7 +2844,7 @@ struct Server::Impl final : core::EventSink {
         }
         if (constrained || xg.on) {  // a client's own structural tag says itself where calls go
           if (frame && !(xg.on && xg.kind == text::XgrammarKind::structural_tag))
-            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, level == 2); tag.is_object()) calls_or_answer = json::dump(tag);
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, level == 2, true); tag.is_object()) calls_or_answer = json::dump(tag);
         } else if (level > 0) {
           if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
             xg.on = true;
@@ -2918,7 +2923,12 @@ struct Server::Impl final : core::EventSink {
         if (c.busy) e.retry_after_s = 1;
         return send_error(e);
       };
-      if (headers && !framed) {
+      SpecCache::Result own;
+      if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
+      if (own.spec) {
+        sp.constraint = own.spec;
+        forced = 0;  // read as any reply's calls
+      } else if (headers && !framed) {
         // a reply that goes on inside a message has no header to follow: unconstrained
       } else if (xg.on) {
         // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
