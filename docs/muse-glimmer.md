@@ -216,6 +216,11 @@ A request with tools (`tool_choice=auto`) and a format of its own (`response_for
 reply is either calls or an answer in the format, never both (a build with xgrammar). The other chat formats hold the whole
 reply to the format, so such a request cannot call a tool there.
 
+`tool_choice: "required"` with thinking off: Muse writes its own calls instead of a JSON list of them (a build with
+xgrammar), and a commentary before them arrives as `content`. Names, types, required parameters, `enum` and number limits
+hold. These rules of a tool's schema do not: `pattern`, `maxLength`, `not`, `minProperties`, and an `enum` that includes
+null. With thinking on, and for a named tool, the call is JSON held to the schema.
+
 ## Benchmark
 
 `xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,
