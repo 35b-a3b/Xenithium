@@ -1131,6 +1131,26 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
 void gqa_attn_fa_set_tail(int mode) { g_tail_on = std::clamp(mode, 0, 2); }
 int gqa_attn_fa_tail() { return g_tail_on; }
 
+namespace {
+// the serve::Options defaults (XEN_FA_MUSE_WIDE, XEN_DEC_MUSE_WIDE) until the arch sets them at load
+bool g_muse_wide_prefill = false, g_muse_wide_decode = false;
+}  // namespace
+void gqa_muse_wide_set(bool prefill, bool decode) {
+  g_muse_wide_prefill = prefill;
+  g_muse_wide_decode = decode;
+}
+bool gqa_muse_wide_prefill() { return g_muse_wide_prefill; }
+bool gqa_muse_wide_decode() { return g_muse_wide_decode; }
+
+namespace {
+// The wide body is built for the shipped prompt numerics only: the int8 KV, int8 q.k with P hi (XEN_PREFILL_ATTN's
+// int8-fast, what auto resolves to), the default rows per group. Calls from kMuseWidePrefillMinRows rows take it.
+constexpr int kMuseWidePrefillMinRows = 256;
+bool muse_wide_prefill_takes(const GqaShape &s, int m, int rows_per_group, bool p_lo, int qk) {
+  return g_muse_wide_prefill && rows_per_group == 0 && s.kv == QsaKv::i8 && qk == 1 && !p_lo && m >= kMuseWidePrefillMinRows;
+}
+}  // namespace
+
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
   if (rows_per_group > 0) return rows_per_group;
   if (s.head_dim == 128) return s.grp() == 16 ? 16 : 32;  // llama (grp 7), flint / Muse TP4 (grp 8): 4 x 8 items; Muse (grp 16): 2 x 16
@@ -1167,8 +1187,7 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
       if (rows_per_group == 16) return fa_muse<8, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
       throw std::invalid_argument("gqa_attn_fa: Muse grp 8 runs 16 / 32 rows per group");
     }
-    static const bool wide = util::env_int_or("XEN_FA_MUSE_WIDE", 1) != 0;
-    if (wide && rows_per_group == 0 && s.kv == QsaKv::i8 && qk == 1 && !p_lo && !g_fa_dec.on && m >= 256)
+    if (muse_wide_prefill_takes(s, m, rows_per_group, p_lo, qk))
       return s.window > 0 ? attn_fa_muse_wide<true>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_fa_muse_wide<false>(q, s, m, c, pos_word, y, ldy, qb, attn);
     if (rows_per_group == 0 || rows_per_group == 16) return fa_muse<16, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
     if (rows_per_group == 8) return fa_muse<16, 8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);

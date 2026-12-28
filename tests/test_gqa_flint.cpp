@@ -437,6 +437,15 @@ void run_rows(Ctx &cx, k::QsaKv kv, bool sliding, int m, int pos0) {
   cx.clear();
 }
 
+// Muse's wide attention bodies for one scope (process-wide switches, off by default)
+struct MuseWideScope {
+  bool prefill = k::gqa_muse_wide_prefill(), decode = k::gqa_muse_wide_decode();
+  MuseWideScope(bool on_prefill, bool on_decode) { k::gqa_muse_wide_set(on_prefill, on_decode); }
+  ~MuseWideScope() { k::gqa_muse_wide_set(prefill, decode); }
+  MuseWideScope(const MuseWideScope &) = delete;
+  MuseWideScope &operator=(const MuseWideScope &) = delete;
+};
+
 // Arch muse_glimmer (group 16 at head_dim 128): a row's bits are its own, whatever rows it runs with. Many rows: the same
 // rows cut into groups 4 rows later (a tile one group reads whole, another masks); decode: 8 rows == 8 one-row steps.
 void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
@@ -509,27 +518,42 @@ void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
   const int p = pos0 + m;
   for (const bool fast : {false, true}) {
     r.s.dec_qk = fast ? 1 : 0, r.s.dec_p_lo = !fast;
-    const auto a = step(cx, r, 8, p, 1);
+    const auto a = step(cx, r, 8, p);
     bool same = true;
     for (int i = 0; i < 8; ++i) {
-      const auto one = step(cx, r, 1, p + i, 1, 0, r.x + static_cast<size_t>(i) * H);
+      const auto one = step(cx, r, 1, p + i, 0, 0, r.x + static_cast<size_t>(i) * H);
       same &= std::equal(one.begin(), one.end(), a.begin() + static_cast<size_t>(i) * r.s.o_k());
     }
     expect(same, std::string("group 16 ") + (sliding ? "sliding" : "full") + " decode (" + (fast ? "int8-fast" : "exact") + "): 8 rows at " + std::to_string(p) +
                      " == 8 one-row steps bit for bit");
   }
-  // the shared-read decode kernel (gqa_attn_muse_decode, the default from 2 rows on) against the segment kernels
-  for (const int n : {2, 5, 8}) {
-    const auto a = step(cx, r, n, p, 1), b = step(cx, r, n, p);
+  // the wide bodies (opt-in: XEN_FA_MUSE_WIDE, XEN_DEC_MUSE_WIDE) against the fa body and the segment kernels; they sum in
+  // another order, so the check is a relative rms
+  const auto rel_rms = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
     double err = 0, ref = 0;
     for (size_t i = 0; i < a.size(); ++i) {
       const double u = k::bf16_value(a[i]), v = k::bf16_value(b[i]);
       err += (u - v) * (u - v), ref += u * u;
     }
-    const double rel = std::sqrt(err / ref);
+    return std::sqrt(err / ref);
+  };
+  constexpr double kWideMostRelRms = 0.01;  // order changes measured 2e-4 to 1.6e-3 (B70); a wrong row reads far above it
+  {
+    const auto fa = rows(0, false, 1);
+    const MuseWideScope wide(true, false);
+    const double rel = rel_rms(rows(0, false, 1), fa);
     char lab[200];
-    std::snprintf(lab, sizeof lab, "group 16 %s shared-read decode: %d rows at %d vs the segment kernels, relative rms %.5f", sliding ? "sliding" : "full", n, p, rel);
-    expect(rel < 0.01, lab);  // (a NaN fails)
+    std::snprintf(lab, sizeof lab, "group 16 %s wide prefill body: %d rows at %d vs the fa body, relative rms %.5f", sliding ? "sliding" : "full", m, pos0, rel);
+    expect(rel < kWideMostRelRms, lab);  // (a NaN fails)
+  }
+  r.s.dec_qk = 1, r.s.dec_p_lo = false;
+  for (const int n : {2, 5, 8}) {
+    const auto seg = step(cx, r, n, p);
+    const MuseWideScope wide(false, true);
+    const double rel = rel_rms(step(cx, r, n, p), seg);
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s wide decode: %d rows at %d vs the segment kernels, relative rms %.5f", sliding ? "sliding" : "full", n, p, rel);
+    expect(rel < kWideMostRelRms, lab);  // (a NaN fails)
   }
   cx.clear();
 }

@@ -315,6 +315,31 @@ constexpr Setting kEntries[] = {
          "Note: the body adds up the attention in another order than the segment kernels, so `on` and `off` give slightly different "
          "replies. With `XEN_DECODE_ATTN=fast` on an 8-bit KV cache it multiplies queries and keys in bf16, where the segment kernels use two "
          "8-bit codes per query. Not used with the trained page selection or page-selected attention."},
+    {.key = "XEN_FA_MUSE_WIDE", .flag = "--fa-muse-wide", .label = "Prefill attention: Muse wide body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::fa_muse_wide>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer, one or two cards: a prompt call of 256 rows or more on the 8-bit KV cache with the int8-fast prompt numerics (the "
+         "defaults) attends with 16 rows per work-item and the softmax as whole matrices.\n"
+         "\n"
+         "`off`  the default: every prompt call uses the fa body\n"
+         "`on`  the wide body\n"
+         "\n"
+         "Gives: + prompt reading speed on long prompts.\n"
+         "Takes: - bit-exactness: the wide body adds up the attention in another order than the fa body, and only calls of 256 rows or more "
+         "take it (on two cards, each card's row range), so a prompt's bits depend on how it is cut into calls: a resumed prompt is not "
+         "bit-identical to a cold read, nor two cards to four.\n"
+         "Note: refused with `XEN_PREFILL_SELECT` (a selected prompt keeps the fa body) and on four cards."},
+    {.key = "XEN_DEC_MUSE_WIDE", .flag = "--dec-muse-wide", .label = "Decode attention: Muse wide body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::dec_muse_wide>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer, one or two cards: a decode step of 2 to 16 rows of one sequence (a drafted chain's check) on the 8-bit KV cache "
+         "with the int8-fast decode numerics reads the context once for all its rows, split over the Xe cores.\n"
+         "\n"
+         "`off`  the default: every decode step uses the segment kernels\n"
+         "`on`  the wide body\n"
+         "\n"
+         "Gives: + decode speed with the drafter.\n"
+         "Takes: - bit-exactness: one-row steps and steps of several sequences keep the segment kernels, which add up in another order, so "
+         "replies with the drafter can differ slightly from replies without it, and a stream alone from the same stream batched.\n"
+         "Note: refused on four cards."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
      .output = Output::numerics, .hidden = true,

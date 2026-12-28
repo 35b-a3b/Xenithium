@@ -39,6 +39,9 @@ constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned row
 constexpr int kDfaChainRows = 9, kDfaChainPos = 1024;
 constexpr int kDfaShortChainRows = 5, kDfaShortChainPos = 4096;
 constexpr int kDfaTreeRows = 12;
+// Muse's wide decode attention (gqa_attn_muse_decode): steps of one sequence with 2..16 rows (a drafted chain's verify;
+// 16 = the kernel's most rows per step). One-row steps stay on the segment kernels.
+constexpr int kMuseWideDecodeMinRows = 2, kMuseWideDecodeMaxRows = 16;
 bool g_dec_fa_on = util::env_unless_zero("XEN_ATTN_DEC_FA");  // the switch (process-wide); gqa_decode_fa_set changes it
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
@@ -1079,9 +1082,9 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
       e.merge = e.attn;
       goto dec_o;
     }
-    static const int muse_dec_rows = util::env_int_or("XEN_DEC_MUSE_WIDE", 2);  // fewest rows that take it, 0 = never
-    if (muse_dec_rows > 0 && rows >= muse_dec_rows && rows <= 16 && seg == rows && s.muse && s.grp() == 16 && s.head_dim == 128 && s.kv == QsaKv::i8 &&
-        s.dec_qk == 1 && !s.dec_p_lo && !sel && !trained && !w.sinks && step.attn_rows == 0 && step.attn_grf == 0 && (step.stride == 0 || step.stride >= kSegRec)) {
+    if (gqa_muse_wide_decode() && rows >= kMuseWideDecodeMinRows && rows <= kMuseWideDecodeMaxRows && seg == rows && s.muse && s.grp() == 16 &&
+        s.head_dim == 128 && s.kv == QsaKv::i8 && s.dec_qk == 1 && !s.dec_p_lo && !sel && !trained && !w.sinks && step.attn_rows == 0 &&
+        step.attn_grf == 0 && (step.stride == 0 || step.stride >= kSegRec)) {
       e.attn = gqa_attn_muse_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv_n(), sc.q, sc.part, sc.attn, step.tree, &e.merge);
       goto dec_o;
     }

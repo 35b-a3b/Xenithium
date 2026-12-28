@@ -31,6 +31,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
            C::decode_numerics, C::int4_prefill_gemm, C::int4_prefill_numerics, C::onednn_prefill, C::resume_align};
   for (const auto *k : {"XEN_PREFILL_SELECT", "XEN_PREFILL_SELECT_GROW", "XEN_PREFILL_SELECT_RECENT"}) p.reads.push_back(k);
   p.reads.push_back("XEN_DRAFTER_INT4");  // the DFlash matrices run int4 on the W4A16 decode GEMMs
+  for (const auto *k : {"XEN_FA_MUSE_WIDE", "XEN_DEC_MUSE_WIDE"}) p.reads.push_back(k);  // Muse's wide attention bodies
   qwen35::refuse_dense27_features(p);
   // one, two or four cards (TP4: each pair of cards holds one of the 2 kv heads whole)
   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_TP"; });
@@ -65,6 +66,12 @@ st::Profile settings_profile(const model::ModelConfig *) {
       {.id = "page-select.int8-fast", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_KV", "XEN_PREFILL_ATTN"},
        .when = st::all_of({selects(), st::any_of({st::is("XEN_KV", "bf16"), st::none_of({st::is("XEN_PREFILL_ATTN", "auto"), st::is("XEN_PREFILL_ATTN", "int8-fast")})})}),
        .why = "muse_glimmer's page-selected prefill runs on the int8 KV with XEN_PREFILL_ATTN auto or int8-fast"},
+      {.id = "fa-muse-wide.select", .kind = st::RuleKind::refuses, .keys = {"XEN_FA_MUSE_WIDE", "XEN_PREFILL_SELECT"},
+       .when = st::all_of({st::is("XEN_FA_MUSE_WIDE", "1"), selects()}),
+       .why = "page-selected prefill keeps the fa body: a block that reads every page matches a prompt under the selection budget bit for bit"},
+      {.id = "muse-wide.tp4", .kind = st::RuleKind::refuses, .keys = {"XEN_FA_MUSE_WIDE", "XEN_DEC_MUSE_WIDE", "XEN_TP"},
+       .when = st::all_of({st::is("XEN_TP", "4"), st::any_of({st::is("XEN_FA_MUSE_WIDE", "1"), st::is("XEN_DEC_MUSE_WIDE", "1")})}),
+       .why = "the wide attention bodies are built for group 16 (one or two cards); four cards keep the fa body and the segment kernels"},
   };
   p.rules.insert(p.rules.begin(), std::begin(own), std::end(own));
   return p;
