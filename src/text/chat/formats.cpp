@@ -982,11 +982,34 @@ class MistralV15Chat final : public text::ChatFormat {
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err,
+                            {.keep_developer = false, .images = opt.images, .join_tool_parts = false}))
+      return false;
     out.clear();
     auto push_sp = [&](std::string s) { out.push_back({std::move(s), true}); };
     auto push_data = [&](std::string s) {
       if (!s.empty()) out.push_back({std::move(s), false});
+    };
+    // NemoChonk's image placeholder is [IMG], a special token; text parts stay data so a client's text cannot become one.
+    // Content parts render in order with no separator, as in mistral-common's v15 encoder. A single trailing image
+    // after text is moved first for user and tool messages (force_img_first / the v15 template's render_content).
+    auto push_content = [&](const Message &m, bool image_first) {
+      const bool any_media = std::any_of(m.image.begin(), m.image.end(), [](uint8_t x) { return x != 0; });
+      if (!any_media) {
+        push_data(m.joined("\n"));
+        return;
+      }
+      std::vector<size_t> order(m.parts.size());
+      for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+      const size_t images = static_cast<size_t>(std::count(m.image.begin(), m.image.end(), 1));
+      if (image_first && images == 1 && !m.parts.empty() && static_cast<size_t>(m.image.size()) == m.parts.size() &&
+          m.image.back() == 1 &&
+          std::none_of(m.image.begin(), m.image.end() - 1, [](uint8_t x) { return x != 0; }))
+        std::rotate(order.begin(), order.end() - 1, order.end());
+      for (const size_t k : order) {
+        if (k < m.image.size() && m.image[k] == 1) push_sp("[IMG]");
+        else push_data(m.parts[k]);
+      }
     };
     push_sp("<s>");
     std::string effort = "high";
@@ -1017,7 +1040,7 @@ class MistralV15Chat final : public text::ChatFormat {
           first_user = false;
         }
         push_sp("[INST]");
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/true);
         push_sp("[/INST]");
       } else if (m.role == "assistant") {
         if (m.reasoning && m.reasoning->is_string() && !m.reasoning->str.empty()) {
@@ -1025,7 +1048,7 @@ class MistralV15Chat final : public text::ChatFormat {
           push_data(m.reasoning->str);
           push_sp("[/THINK]");
         }
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/false);
         for (const auto &c : m.calls) {
           push_sp("[TOOL_CALLS]");
           push_data(c.name);
@@ -1035,7 +1058,7 @@ class MistralV15Chat final : public text::ChatFormat {
         push_sp("</s>");
       } else if (m.role == "tool") {
         push_sp("[TOOL_RESULTS]");
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/true);
         push_sp("[/TOOL_RESULTS]");
       }
     }
