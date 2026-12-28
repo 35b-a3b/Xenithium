@@ -71,6 +71,10 @@ std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const Xg
 // value then). Only what the document can reach counts: an unused $defs entry does not, nor the data of const / enum.
 std::string unenforced_schema_rule(const json::Value &schema);
 
+// Whether a number or integer the document can reach has a minimum, maximum, exclusiveMinimum or exclusiveMaximum: the
+// native grammar takes any number there, xgrammar enforces them.
+bool has_number_limits(const json::Value &schema);
+
 // For the gates: as walk_constraint (json_constraint.hpp).
 struct XgrammarWalk {
   int first_rejected = -1;

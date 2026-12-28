@@ -814,6 +814,7 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   SpecCache specs;  // the compiled constraints by kind, start and source
   std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
+  std::unique_ptr<GrammarChecker> limits_checker;  // for SpecCache::Lane::limits: a check waits for the one before it
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -828,7 +829,7 @@ struct Server::Impl final : core::EventSink {
   // the native ones by its source text. lane: single for a source a client wrote.
   SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
                                   text::StartWith start_with = {}) {
-    if (lane == SpecCache::Lane::single && source.size() > kMaxGrammarBytes)
+    if (lane != SpecCache::Lane::open && source.size() > kMaxGrammarBytes)
       return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
     std::shared_ptr<const text::XgrammarVocab> xv;
     {
@@ -838,15 +839,16 @@ struct Server::Impl final : core::EventSink {
         xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
         if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
         if (xvocab && !cfg.grammar_check.empty())
-          checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
+          for (auto* c : {&checker, &limits_checker})  // the process starts with its first check
+            *c = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
       }
       if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
       xv = xvocab;
     }
     return specs.get(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
                      lane, [&](std::string& e) -> SpecCache::Spec {
-                       if (lane == SpecCache::Lane::single && checker) {
-                         const GrammarChecker::Verdict v = checker->check(text::xgrammar_kind_name(kind), source);
+                       if (lane != SpecCache::Lane::open && checker) {
+                         const GrammarChecker::Verdict v = (lane == SpecCache::Lane::limits ? limits_checker : checker)->check(text::xgrammar_kind_name(kind), source);
                          if (v.outcome == GrammarChecker::Outcome::unavailable) throw SpecCache::Retry(v.err);
                          if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
                        }
@@ -2948,7 +2950,11 @@ struct Server::Impl final : core::EventSink {
         }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+        // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
+        const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
         SpecCache::Result c = constraint_for(s, raw_choice, after);
+        const SpecCache::Result without = c;
+        if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
         // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
         // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
         // tool call goes on without the rule: the call is what the client asked for.
@@ -2956,9 +2962,10 @@ struct Server::Impl final : core::EventSink {
         if (!dropped.empty()) {
           c.err = "the schema rule " + dropped + " cannot be enforced";
         } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
-          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
+          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
           if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
           c = std::move(x);
+          if (!c.spec && !c.busy && forced != 0 && without.spec) c = without;  // the call, without the limits
         }
         sp.constraint = c.spec;
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");

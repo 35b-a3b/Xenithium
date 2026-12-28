@@ -46,9 +46,10 @@ const json::Value *schema_ref(const json::Value &root, const std::string &ref) {
   return v;
 }
 
-}  // namespace
-
-std::string unenforced_schema_rule(const json::Value &schema) {
+// Every schema the document can reach, until `stop` returns true for one (then true). `stop` also sees which of them are
+// read for their type and the rules beside it (typed): not a reference, a constant or a combination.
+template <class Stop>
+bool any_schema(const json::Value &schema, const Stop &stop) {
   std::vector<const json::Value *> todo{&schema};
   std::unordered_set<const json::Value *> seen;  // a recursive schema refers to itself
   const auto each = [&](const json::Value *list) {
@@ -58,8 +59,8 @@ std::string unenforced_schema_rule(const json::Value &schema) {
     const json::Value &s = *todo.back();
     todo.pop_back();
     if (!s.is_object() || !seen.insert(&s).second) continue;
-    if (s.get("not")) return "'not'";
-    if (s.get("if") && (s.get("then") || s.get("else"))) return "'if' with 'then' or 'else'";
+    const bool typed = !s.get_string("$ref") && !s.get("const") && !s.get("enum") && !s.get_array("anyOf") && !s.get_array("oneOf") && !s.get_array("allOf");
+    if (stop(s, typed)) return true;
     // the order in which both grammars read a schema: what comes first decides, the rest beside it is not read
     if (const std::string *ref = s.get_string("$ref")) {
       if (const json::Value *v = schema_ref(schema, *ref)) todo.push_back(v);
@@ -69,7 +70,6 @@ std::string unenforced_schema_rule(const json::Value &schema) {
     if (const json::Value *a = s.get_array("anyOf")) { each(a); continue; }
     if (const json::Value *a = s.get_array("oneOf")) { each(a); continue; }
     if (const json::Value *a = s.get_array("allOf")) {
-      if (a->arr.size() > 1) return "'allOf' with more than one schema";
       each(a);
       continue;
     }
@@ -80,7 +80,32 @@ std::string unenforced_schema_rule(const json::Value &schema) {
     for (const char *k : {"items", "additionalProperties", "propertyNames", "unevaluatedProperties", "unevaluatedItems"})
       if (const json::Value *v = s.get(k)) todo.push_back(v);
   }
-  return {};
+  return false;
+}
+
+}  // namespace
+
+std::string unenforced_schema_rule(const json::Value &schema) {
+  std::string rule;
+  any_schema(schema, [&](const json::Value &s, bool) {
+    if (s.get("not")) rule = "'not'";
+    else if (s.get("if") && (s.get("then") || s.get("else"))) rule = "'if' with 'then' or 'else'";
+    else if (s.get_string("$ref") || s.get("const") || s.get("enum") || s.get_array("anyOf") || s.get_array("oneOf")) return false;
+    else if (const json::Value *a = s.get_array("allOf"); a && a->arr.size() > 1) rule = "'allOf' with more than one schema";
+    return !rule.empty();
+  });
+  return rule;
+}
+
+bool has_number_limits(const json::Value &schema) {
+  const auto number = [](const json::Value *t) { return t && t->is_string() && (t->str == "number" || t->str == "integer"); };
+  return any_schema(schema, [&](const json::Value &s, bool typed) {
+    const json::Value *t = s.get("type");
+    if (!typed || !(number(t) || (t && t->is_array() && std::any_of(t->arr.begin(), t->arr.end(), [&](const json::Value &x) { return number(&x); })))) return false;
+    for (const char *k : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"})
+      if (s.get(k)) return true;
+    return false;
+  });
 }
 
 const char *xgrammar_kind_name(XgrammarKind k) {
