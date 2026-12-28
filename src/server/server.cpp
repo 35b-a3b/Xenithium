@@ -719,8 +719,9 @@ struct Server::Impl final : core::EventSink {
   // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
   // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
   bool muse_answer_fallback = false;
-  std::shared_ptr<const text::MessageFrame> frame;  // Muse: its replies' message headers (a thinking chat's constraint follows them)
+  std::shared_ptr<const text::MessageFrame> frame;  // the chat format's message headers (a thinking chat's constraint follows them)
   std::vector<int32_t> frame_prompt;                // the generation prompt they follow
+  int32_t frame_answer_marker = -1;                 // the token that ends the answer's header
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -787,14 +788,9 @@ struct Server::Impl final : core::EventSink {
       // Never infer an answer from prose in a framed self message.
       for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
         if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
-      const auto ids = [&](const char* header) { return text::encode_segment(tok, {.text = header, .special = true}); };
-      if (parser_markup.size() == 4)
-        frame = std::make_shared<const text::MessageFrame>(text::MessageFrame{.think = ids(" to=self<|message|>"), .answer = ids(" to=user<|message|>"),
-                                                                              .end = tok.token_id("<|eom|>"), .next = ids("<|start|>assistant to=user<|message|>"),
-                                                                              .vocab = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size()});
-      frame_prompt = ids("<|start|>assistant");
       muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
     }
+    if (const auto h = chat_fmt ? chat_fmt->message_headers() : std::nullopt) set_message_frame(*h);
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
@@ -807,6 +803,24 @@ struct Server::Impl final : core::EventSink {
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
     if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
+  }
+
+  // The chat format's message headers as tokens. Only when its end and answer markers are special tokens of this
+  // tokenizer: as text they would also match a body's prose.
+  void set_message_frame(const text::ChatFormat::MessageHeaders& h) {
+    const auto special = [&](const std::string& t) {
+      const int32_t id = tok.token_id(t);
+      return id >= 0 && tok.is_special(id) ? id : -1;
+    };
+    const auto ids = [&](const std::string& text) { return text::encode_segment(tok, {.text = text, .special = true}); };
+    const int32_t end = special(h.end), marker = special(h.answer_marker);
+    if (end < 0 || marker < 0) return;
+    auto f = std::make_shared<const text::MessageFrame>(text::MessageFrame{.think = ids(h.think), .answer = ids(h.answer), .end = end, .next = ids(h.next),
+                                                                           .vocab = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size()});
+    if (!f->valid()) return;
+    frame = std::move(f);
+    frame_prompt = ids(h.prompt_tail);
+    frame_answer_marker = marker;
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -2978,10 +2992,16 @@ struct Server::Impl final : core::EventSink {
       }
       // no </think> to wait for: the format is the answer message's, after the reasoning message
       bool either = false;
-      if (framed && !calls_or_answer.empty() && sp.constraint && !cfg.eos_ids.empty()) {
+      // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
+      const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
+      if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
         const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
-        if (c.busy) return refuse(c, "tools");
-        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, tok.token_id("<|message|>"), cfg.eos_ids.front());
+        // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
+        if (c.busy) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
+        }
+        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
       }
       if (framed && thinking && !headers && !either)
         sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);

@@ -634,6 +634,13 @@ class Qwen3Chat final : public text::ChatFormat {
   Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
     return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, answer ? MuseReply::to_answer : MuseReply::calls) : Value();
   }
+  // Muse writes its reasoning and its answer as messages to `self` and to `user` (the generation prompt opens the first
+  // header; a later message brings its whole header)
+  std::optional<MessageHeaders> message_headers() const override {
+    if (tpl_ != ChatTemplate::muse_glimmer) return std::nullopt;
+    return MessageHeaders{.think = " to=self<|message|>", .answer = " to=user<|message|>", .end = "<|eom|>",
+                          .next = "<|start|>assistant to=user<|message|>", .prompt_tail = "<|start|>assistant", .answer_marker = "<|message|>"};
+  }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
@@ -1141,6 +1148,7 @@ class JinjaChat final : public text::ChatFormat {
   Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
     return base_->calls_or_answer_grammar(tools, parallel_calls, strict, answer);
   }
+  std::optional<MessageHeaders> message_headers() const override { return base_->message_headers(); }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;

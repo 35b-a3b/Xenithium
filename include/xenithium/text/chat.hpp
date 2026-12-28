@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -154,6 +155,18 @@ class ChatFormat {
     (void)tools, (void)parallel_calls, (void)strict, (void)answer;
     return {};
   }
+  // A format whose reasoning and answer are separate messages under headers, with no </think> between them: the headers
+  // as text, special tokens spelled out, for a format's constraint that starts at the answer (text::MessageFrame).
+  struct MessageHeaders {
+    std::string think;          // opens a reasoning message at the reply's start
+    std::string answer;         // opens the answer there, without reasoning
+    std::string end;            // the special token that ends the reasoning message
+    std::string next;           // the answer message's whole header after it
+    std::string prompt_tail;    // what the generation prompt ends with: the headers follow it
+    std::string answer_marker;  // the special token that ends the answer's header (where the answer's text starts)
+  };
+  // nullopt: the format has no such headers (a thinking reply's constraint starts after </think>).
+  [[nodiscard]] virtual std::optional<MessageHeaders> message_headers() const { return std::nullopt; }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when
