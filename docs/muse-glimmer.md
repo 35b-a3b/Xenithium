@@ -39,7 +39,7 @@ The verified bake is published as
 ## Meta's own int4 checkpoint
 
 `meta-models/Muse-Glimmer-1.5-30B-INT4` is trained for int4 (QAT): `w = (q + o) s` with a scale `s` and a fractional offset `o`
-per 256 columns. Convert it once (numpy, no GPU, about 25 GB):
+per 256 columns. Convert it once (numpy, no GPU; 22.5 GB written, 45 s from NVMe, 9.5 GB of host memory):
 
 ```bash
 tools/quant/convert_muse_qat.py /path/to/Muse-Glimmer-1.5-30B-INT4 /path/to/muse-glimmer-1.5-30b-int4-xen
@@ -47,8 +47,10 @@ XEN_MODEL=/path/to/muse-glimmer-1.5-30b-int4-xen XEN_PREFILL_W4=a8 scripts/start
 ```
 
 The trunk's codes, scales and offsets are copied exactly; the offsets become `.qoffset` tensors (F16, `[k/256][n]`) beside the GPTQ
-ones. The embedding, the `lm_head` and the vision tower are dequantised to bf16. The prompt GEMMs of such a checkpoint need
-`XEN_PREFILL_W4=a8` (oneDNN); with W4A16 prompts the server stops with an error. A checkpoint without `.qoffset` runs as before.
+ones. The embedding, the `lm_head` and the vision tower are dequantised to bf16. The converter stops on a source tensor of
+another dtype or one it does not read. The prompt GEMMs of such a checkpoint need `XEN_PREFILL_W4=a8` (oneDNN): the load
+refuses W4A16 prompts, and an `XEN_PREFILL_A8_KEEP` list naming one of its matrices. Each matrix's offset tables for those
+GEMMs (1/32 of its int4 bytes) are made at load, before the KV pool is sized. A checkpoint without `.qoffset` runs as before.
 
 ## Serving with the DFlash 2 drafter
 

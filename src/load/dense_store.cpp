@@ -130,7 +130,7 @@ DenseStore::DenseStore(Fabric &fabric) : fab_(fabric), cards_(static_cast<int>(f
 DenseStore::~DenseStore() {
   for (const uint8_t *w : zp_registered_) kernels::w4_clear_zero_points(w);
   for (const uint8_t *w : aff_registered_) kernels::w4_clear_affine(w);
-  for (const uint8_t *w : off_registered_) kernels::w4_clear_offsets(w);
+  for (const W4OffsetMatrix &m : off_mats_) kernels::w4_clear_offsets(m.w4.w);
   for (int c = 0; c < cards_; ++c) fab_.copy(c).wait();
   for (void *p : dev_blocks_) fab_.release(p);
   for (void *p : host_blocks_) fab_.release(p);
@@ -549,10 +549,6 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           kernels::w4_set_zero_points(dt.ptr, dt.zeros);
           zp_registered_.push_back(dt.ptr);
         }
-        if (!it.src_o.empty()) {
-          kernels::w4_set_offsets(dt.ptr, reinterpret_cast<const sycl::half *>(dt.ptr + it.zero_off));
-          off_registered_.push_back(dt.ptr);
-        }
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::mlx) {
           dt.biases = reinterpret_cast<const uint16_t *>(dt.ptr + it.zero_off);
           dt.group = static_cast<int>(it.G);
@@ -562,6 +558,10 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         dt.rows = it.rows;
         dt.cols = it.cols;
         dt.bytes = it.payload;
+        if (!it.src_o.empty()) {
+          kernels::w4_set_offsets(dt.ptr, reinterpret_cast<const sycl::half *>(dt.ptr + it.zero_off));
+          off_mats_.push_back({.card = it.card, .w4 = dt.w4()});
+        }
         if (host)
           for (int c = 0; c < C; ++c) t_[static_cast<size_t>(c)][sp.key.empty() ? sp.name : sp.key] = dt;
         else {

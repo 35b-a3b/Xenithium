@@ -1262,7 +1262,7 @@ const uint16_t *w4_affine(const uint8_t *w_packed) {
   return it == g_aff.end() ? nullptr : it->second;
 }
 
-// The fractional-offset registry (int4 g256: arch muse_glimmer's QAT weights): packed-weight pointer -> its fp16 offsets.
+// The fractional-offset registry (int4 with a fractional offset per 256-k group, w = (q + o) s): packed-weight pointer -> its fp16 offsets.
 namespace {
 std::mutex g_off_mu;
 std::unordered_map<const uint8_t *, const sycl::half *> g_off;

@@ -636,6 +636,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const std::vector<model::DenseSpec> dense_plan = dense_plan_of(ck, *arch, opt_);
   check_mlp_slices(ck, dense_plan, cfg_, opt_.mlp_columns);  // gate, up and down of a card name the same columns
   dense_->load(ck, dense_plan, opt.threads);
+  if (dense_->has_w4_offsets() && !opt_.prefill_w4_a8)
+    throw std::invalid_argument("qwen35 model: " + dir + " holds int4 fractional offsets (.qoffset): its prompt GEMMs run W4A8 only (--prefill-w4 a8)");
+  for (const auto &m : dense_->w4_offset_matrices())  // their W4A8 calls' tables, before any VRAM fit
+    k::onednn_pf_offsets_prepare(fab.compute(static_cast<size_t>(m.card)), m.w4.w, m.w4.scales, m.w4.n, m.w4.k);
   // weights + scratch, before any VRAM fit
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt_.mlp_columns, opt.prefill_chunk);
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
@@ -2903,8 +2907,11 @@ void Model::apply_a8_keep(const std::string &spec) {
       }
   }
   k::w4a16_pf_a8_keep_clear();
-  for (const uint8_t *w : keep)
-    if (w) k::w4a16_pf_a8_keep(w);
+  for (const uint8_t *w : keep) {
+    if (!w) continue;
+    if (k::w4_offsets(w)) throw std::invalid_argument("qwen35 model: prefill_a8_keep: " + spec + " names a matrix with int4 fractional offsets, whose prompt GEMMs run W4A8 only");
+    k::w4a16_pf_a8_keep(w);
+  }
   opt_.prefill_a8_keep = spec;
 }
 

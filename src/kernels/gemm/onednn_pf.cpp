@@ -85,6 +85,7 @@ struct Dev {
   struct Off {
     bf16 *b = nullptr;  // (o + 8) s
     sycl::half *s = nullptr;  // s [k/256][n] (the g128 rows hold each scale twice)
+    int n = 0, k = 0;  // the matrix the tables belong to
   };
   std::unordered_map<const uint8_t *, Off> corr;
   bf16 *rsum = nullptr;
@@ -307,10 +308,17 @@ sycl::event run(Dev &d, dnnl::matmul &mm, int m, int n, int k, const int8_t *aq,
 class OneDnnOffsetWeights;
 class OneDnnOffsetSums;
 
-// (o + 8) s [k/256][n] of a matrix with fractional offsets, computed on its first use and kept
+// (o + 8) s [k/256][n] of a matrix with fractional offsets, and its scales one per 256-k group, computed once and kept
+// (onednn_pf_offsets_prepare at load; else at the matrix's first call)
 const Dev::Off &offset_weights(Dev &d, const uint8_t *w_packed, const sycl::half *off, const sycl::half *s, int n, int k) {
+  if (k % kW4OffGroup) throw std::logic_error("onednn_pf: a matrix with fractional offsets has k = " + std::to_string(k) + ", not a multiple of 256");
   auto it = d.corr.find(w_packed);
-  if (it != d.corr.end()) return it->second;
+  if (it != d.corr.end()) {
+    if (it->second.n != n || it->second.k != k)
+      throw std::logic_error("onednn_pf: offsets kept for " + std::to_string(it->second.n) + " x " + std::to_string(it->second.k) + ", called as " +
+                             std::to_string(n) + " x " + std::to_string(k));
+    return it->second;
+  }
   const size_t G = static_cast<size_t>(k / kW4OffGroup), N = static_cast<size_t>(n);
   bf16 *b = sycl::malloc_device<bf16>(G * N, d.q);
   if (!b) throw std::runtime_error("onednn_pf: no VRAM for a matrix's offsets");
@@ -320,7 +328,7 @@ const Dev::Off &offset_weights(Dev &d, const uint8_t *w_packed, const sycl::half
   sycl::half *s2 = sycl::malloc_device<sycl::half>(G * N, d.q);
   if (!s2) throw std::runtime_error("onednn_pf: no VRAM for a matrix's scales");
   for (size_t g = 0; g < G; ++g) d.q.memcpy(s2 + g * N, s + 2 * g * N, N * sizeof(sycl::half));
-  return d.corr.emplace(w_packed, Dev::Off{b, s2}).first->second;
+  return d.corr.emplace(w_packed, Dev::Off{.b = b, .s = s2, .n = n, .k = k}).first->second;
 }
 
 // dst [m][n] = (A's sums per 256-k group) (o + 8) s: the part of w = (q - 8) s + (o + 8) s the symmetric matmul leaves out,
@@ -407,6 +415,13 @@ void onednn_pf_keep_count(sycl::queue &q, int *kept, int *filled) {
   if (filled) *filled = f;
 }
 int w4a16_pf_onednn() { return g_min_n; }
+
+void onednn_pf_offsets_prepare(sycl::queue &q, const uint8_t *w_packed, const sycl::half *scales, int n, int k) {
+  const sycl::half *off = w4_offsets(w_packed);
+  if (!off) throw std::logic_error("onednn_pf_offsets_prepare: the matrix has no fractional offsets (w4_set_offsets)");
+  std::lock_guard<std::mutex> lk(g_mu);
+  offset_weights(dev_of(q), w_packed, off, scales, n, k);
+}
 // experiment: rows per call below which the ESIMD body stays
 int g_min_m = util::env_int_or("XEN_PF_ONEDNN_MIN_M", 1024);
 void w4a16_pf_set_onednn_rows(int min_m) { g_min_m = std::max(1, min_m); }
