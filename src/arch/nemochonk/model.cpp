@@ -356,8 +356,9 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int>, Entry> map;
   // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
-  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
-  std::map<std::tuple<int, int, int, int, int, int>, Entry> accept_map;
+  // Keyed by (n_segs, seg_rows, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
+  // seg_rows: the commit reads row seg * seg_rows + keep - 1 of the verify snapshots, and a recording holds seg_rows.
+  std::map<std::tuple<int, int, int, int, int, int, int>, Entry> accept_map;
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt)
@@ -2812,7 +2813,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     namespace sx = sycl::ext::oneapi::experimental;
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
     const int start_p = (wire_parity_ << 1) | rows_wire_parity_;
-    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
+    const auto key = std::make_tuple(n_segs, verify_seg_rows_, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
     auto it = graphs_->accept_map.find(key);
     if (it == graphs_->accept_map.end()) {
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
