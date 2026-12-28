@@ -19,6 +19,7 @@
 
 #include "xenithium/core/engine.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace xenithium::text {
 
@@ -64,6 +65,11 @@ struct StartWith {
 std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const XgrammarVocab &vocab, XgrammarKind kind,
                                                                         const std::string &source, int32_t start_after,
                                                                         std::string &err, StartWith start_with = {});
+
+// The first rule of a JSON schema that neither grammar enforces, in words for a client's error; empty = none. xgrammar
+// compiles these and drops them without a sign: not, if with then / else, and allOf with more than one schema (any JSON
+// value then). Only what the document can reach counts: an unused $defs entry does not, nor the data of const / enum.
+std::string unenforced_schema_rule(const json::Value &schema);
 
 // For the gates: as walk_constraint (json_constraint.hpp).
 struct XgrammarWalk {
