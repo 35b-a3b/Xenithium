@@ -6,8 +6,8 @@
 //       <atem:parameter name="url">https://...</atem:parameter>
 //     </atem:invoke>
 //   </atem:function_calls>
-// Route native recipient messages before translating ATEM invocations to qwen3_xml
-// for the existing schema typing and indexed tool deltas.
+// Native recipient messages are routed first. A tool message is read here; a reply without headers has its ATEM
+// invocations translated to qwen3_xml for that parser.
 #include "chat_internal.hpp"
 
 #include <algorithm>
@@ -103,6 +103,15 @@ std::string to_qwen_xml(std::string_view block, const std::vector<std::string> &
   return out;
 }
 
+// A name as the template writes it in an attribute (esc_attr).
+std::string unescaped(std::string s) {
+  constexpr std::pair<std::string_view, std::string_view> kEntities[] = {
+      {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&amp;", "&"}};  // &amp; last
+  for (const auto &[from, to] : kEntities)
+    for (size_t i = s.find(from); i != npos; i = s.find(from, i + to.size())) s.replace(i, from.size(), to);
+  return s;
+}
+
 // The generation prompt already supplied "<|start|>assistant" for the first recipient.
 // Later messages supply the whole header. Keep the control tokens until after framing:
 // "assistant to=..." inside a body is ordinary text, not a channel transition.
@@ -113,24 +122,29 @@ constexpr Literal kMuseMarkers[] = {
 class MuseParser final : public text::OutputParser {
  public:
   MuseParser(bool thinking, bool tools, const Value *schemas)
-      : thinking_(thinking), tools_(tools), names_(tool_names(schemas)), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
+      : thinking_(thinking), tools_(tools), names_(tool_names(schemas)), schemas_(schemas), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     lexer_.feed(text, [&](Lit k, std::string_view t) { consume(k, t, out); });
   }
 
+  void cut() override { cut_ = true; }
+
   void finish(std::vector<text::Delta> &out) override {
     lexer_.finish([&](Lit k, std::string_view t) { consume(k, t, out); });
+    if (channel_ == Channel::tool) read_calls(false, out);
     // Do not flush a recipient cut off by the token limit as answer text.
     const auto h = py_strip(header_);
     if (channel_ == Channel::initial && !starts_with(h, "to=") && !starts_with(h, "assistant to="))
-      inner_->feed(header_, out);
-    if (channel_ == Channel::legacy && !buf_.empty()) inner_->feed(buf_, out);
+      feed_inner(header_, out);
+    if (channel_ == Channel::legacy && !buf_.empty()) feed_inner(buf_, out);
+    const size_t from = out.size();
     inner_->finish(out);
+    renumber(from, out);
   }
 
-  int tool_calls() const override { return inner_->tool_calls(); }
-  bool tool_markup() const override { return inner_->tool_markup(); }
+  int tool_calls() const override { return inner_->tool_calls() + calls_; }
+  bool tool_markup() const override { return calls_ > 0 || inner_->tool_markup(); }
 
  private:
   enum class Channel { initial, header, self, visible, tool, ignore, legacy };
@@ -147,6 +161,7 @@ class MuseParser final : public text::OutputParser {
         else channel_ = Channel::ignore;
         first_ = true;
       } else {
+        if (channel_ == Channel::tool) read_calls(true, out);
         channel_ = Channel::header;
       }
       header_.clear();
@@ -179,14 +194,138 @@ class MuseParser final : public text::OutputParser {
       return;
     }
     buf_.append(t);
-    drain(out);
+    if (channel_ == Channel::legacy) drain(out);  // a tool message is read when it is complete
   }
 
-  // Only complete invocations are meaningful in a tool channel. In particular,
-  // the whitespace between ATEM tags must not end up in reasoning or content.
-  void plain(std::string_view s, std::vector<text::Delta> &out) {
-    if (channel_ == Channel::legacy) inner_->feed(s, out);
+  void feed_inner(std::string_view s, std::vector<text::Delta> &out) {
+    const size_t from = out.size();
+    inner_->feed(s, out);
+    renumber(from, out);
   }
+  void renumber(size_t from, std::vector<text::Delta> &out) const {  // inner_ counts its own calls only
+    for (size_t i = from; i < out.size(); ++i)
+      if (out[i].kind == text::Delta::tool_start || out[i].kind == text::Delta::tool_args) out[i].index += calls_;
+  }
+
+  // ---- a tool message (buf_). Only complete invocations count; other text there is dropped. A value is raw text and
+  // the markup has no escape for its own tags, so a file about this format holds whole calls: a value ends at the
+  // "</atem:parameter>" the rest of the call follows, not at the first one.
+  const Value *function(std::string_view name) const {
+    if (schemas_ && schemas_->is_array())
+      for (const Value &t : schemas_->arr)
+        if (const Value *f = t.get_object("function"))
+          if (const std::string *n = f->get_string("name"); n && *n == name) return f;
+    return nullptr;
+  }
+  static const Value *declared(const Value *function, std::string_view key) {
+    const Value *p = function ? function->get_object("parameters") : nullptr;
+    const Value *props = p ? p->get_object("properties") : nullptr;
+    return props ? props->get(key) : nullptr;
+  }
+  // A value as written, except a single line that stands on a line of its own ("\nOslo\n") and one of a fixed set of
+  // strings with a line break on either side: those lose the line breaks.
+  static std::string_view value_of(std::string_view v, const Value *schema) {
+    std::string_view line = v;
+    if (starts_with(line, "\n")) line.remove_prefix(1);
+    if (ends_with(line, "\n")) line.remove_suffix(1);
+    if (line.size() == v.size()) return v;
+    if (v.size() - line.size() == 2 && !line.empty() && line.find('\n') == npos) return line;
+    const Value *choices = schema && schema->is_object() ? schema->get_array("enum") : nullptr;
+    const auto offered = [&](std::string_view x) {
+      for (const Value &c : choices->arr)
+        if (c.is_string() && c.str == x) return true;
+      return false;
+    };
+    return choices && !offered(v) && offered(line) ? line : v;
+  }
+  static std::string tag_name(std::string_view s, size_t at) {
+    const size_t gt = s.find('>', at);
+    return gt == npos ? std::string() : unescaped(name_attr(s.substr(at, gt - at + 1)));
+  }
+  // After an "</atem:invoke>": only the wrapper's end, then the message's end or a call to an offered tool.
+  bool call_ends(std::string_view s, size_t i) const {
+    for (const std::string_view wrapper : {kCallsClose, kCallsOpen})
+      if (i = skip_space(s, i); starts_with(s.substr(i), wrapper)) i += wrapper.size();
+    i = skip_space(s, i);
+    if (i == s.size() || (cut_ && starts_with(kCallsClose, s.substr(i)))) return true;
+    return starts_with(s.substr(i), kInvokeOpen) && function(resolve_name(tag_name(s, i), names_));
+  }
+  // From the "<atem:parameter" at i: only parameters without markup in their values, then the call's end. Else where it stops.
+  bool only_parameters(std::string_view s, size_t i, size_t &stop) const {
+    for (;;) {
+      const size_t gt = s.find('>', i), tag = gt == npos ? npos : s.find("atem:", gt);
+      stop = tag == npos ? s.size() : tag;
+      if (tag == npos || tag < 2 || !starts_with(s.substr(tag - 2), kParamClose)) return false;
+      i = skip_space(s, tag - 2 + kParamClose.size());
+      if (starts_with(s.substr(i), kInvokeClose)) return call_ends(s, i + kInvokeClose.size());
+      if (!starts_with(s.substr(i), kParamOpen)) return false;
+    }
+  }
+  // Where the value of `key` that starts at `from` ends. ended: the message is complete.
+  size_t value_end(std::string_view s, size_t from, std::string_view key, const Value &args, const Value *fn, bool ended) const {
+    const size_t quote = s.find(kAtemPrefix, from);  // markup in the value: from there on a closing tag may be quoted
+    size_t last = npos, open = s.find(kParamOpen, from), stop = 0;
+    long quoted = 0;  // parameters opened in the value and not closed: a closing tag then belongs to the quoted call
+    for (size_t c = s.find(kParamClose, from); c != npos; c = s.find(kParamClose, c + 1), --quoted) {
+      for (; open < c; open = s.find(kParamOpen, open + 1)) quoted = std::max(quoted, 0L) + 1;
+      const size_t next = skip_space(s, c + kParamClose.size());
+      const std::string_view rest = s.substr(next);
+      if (starts_with(rest, kParamOpen)) {
+        if (c < quote) return c;
+        const std::string other = tag_name(s, next);
+        if (other == key || args.get(other)) continue;
+        if (declared(fn, other) || (quoted <= 0 && next >= stop && only_parameters(s, next, stop))) return c;
+      } else if (starts_with(rest, kInvokeClose)) {
+        if (c < quote || ((!cut_ || quoted <= 0) && call_ends(s, next + kInvokeClose.size()))) return c;
+        last = c;
+      }
+    }
+    return ended ? last : npos;
+  }
+  void read_calls(bool ended, std::vector<text::Delta> &out) {
+    const std::string_view s = buf_;
+    const size_t closed = s.rfind(kParamClose);  // no value ends after it
+    size_t pos = 0, close = 0;
+    for (size_t at = s.find(kInvokeOpen); at != npos; at = s.find(kInvokeOpen, pos)) {
+      const size_t gt = s.find('>', at);
+      if (gt == npos) return;
+      pos = gt + 1;
+      const std::string name = resolve_name(tag_name(s, at), names_);
+      if (name.empty()) continue;
+      const Value *fn = function(name);
+      Value args = Value::object();
+      for (;;) {
+        if (close < pos || close == 0) close = s.find(kInvokeClose, pos);  // kept: a call has many parameters
+        if (close == npos) return;                                         // cut off
+        const size_t p = s.substr(0, close).find(kParamOpen, pos);
+        if (p == npos) {
+          pos = close + kInvokeClose.size();
+          break;
+        }
+        const size_t from = s.find('>', p);
+        if (from == npos) return;
+        const std::string key = tag_name(s, p);
+        if (closed == npos || closed < from) {
+          // a complete call whose last value was never closed: the call without that value (the client can say what is missing)
+          if (cut_) return;
+          pos = close + kInvokeClose.size();
+          break;
+        }
+        const size_t end = value_end(s, from + 1, key, args, fn, ended);
+        if (end == npos) return;
+        args.set(key, Value::string(value_of(s.substr(from + 1, end - from - 1), declared(fn, key))));
+        pos = end + kParamClose.size();
+      }
+      fix_arg_types(args, schemas_, name);
+      const int index = tool_calls();
+      out.push_back({text::Delta::tool_start, name, index});
+      out.push_back({text::Delta::tool_args, json::dump(args, json::Style::python), index});
+      ++calls_;
+    }
+  }
+
+  // ---- a reply without message headers (Channel::legacy)
+  void plain(std::string_view s, std::vector<text::Delta> &out) { feed_inner(s, out); }
 
   // Stream the text before any possible `<atem:` tag at once; keep only a trailing partial prefix of "<atem:" back
   // for the next chunk (a tag may straddle chunks). A complete `<atem:invoke>...</atem:invoke>` block is translated
@@ -218,7 +357,7 @@ class MuseParser final : public text::OutputParser {
         std::string block = buf_.substr(0, close + kInvokeClose.size());
         std::string xml = to_qwen_xml(block, names_);
         if (xml.empty()) plain(block, out);
-        else inner_->feed(xml, out);
+        else feed_inner(xml, out);
         buf_.erase(0, close + kInvokeClose.size());
         continue;
       }
@@ -235,8 +374,11 @@ class MuseParser final : public text::OutputParser {
   Lexer lexer_{kMuseMarkers};
   Channel channel_ = Channel::initial;
   bool thinking_, tools_, first_ = true, seen_self_ = false, seen_visible_ = false;
+  bool cut_ = false;    // the reply stopped at its token limit
+  int calls_ = 0;       // calls read from tool messages (inner_ counts the others)
   std::string header_;
   std::vector<std::string> names_;  // the request's tool names (resolve_name)
+  const Value *schemas_;
   std::unique_ptr<text::OutputParser> inner_;
   std::string buf_;
 };
