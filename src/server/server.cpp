@@ -2965,7 +2965,13 @@ struct Server::Impl final : core::EventSink {
           SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
           if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
           c = std::move(x);
-          if (!c.spec && !c.busy && forced != 0 && without.spec) c = without;  // the call, without the limits
+          // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
+          // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
+          if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
+            static std::once_flag told;
+            std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
+            c = without;
+          }
         }
         sp.constraint = c.spec;
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");

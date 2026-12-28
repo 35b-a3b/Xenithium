@@ -7054,6 +7054,17 @@ void test_server(const std::string &tokdir) {
       post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st);
       expect(st == (text::xgrammar_available() ? with : 200), std::string("server: a schema that limits a number answers ") + std::to_string(st) + " " + s);
     }
+    if (text::xgrammar_available()) {  // a grammar check process that cannot start: the limits are dropped (said once), not a 503 each time
+      core::StubEngine stub_nc(sc);
+      Running nc;
+      start_server(nc, stub_nc, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+                   [](xenithium::server::Config &cfg) { cfg.grammar_check = {"/nonexistent/xenithium-grammar-check"}; });
+      for (int i = 0; i < 2; ++i) {
+        post(nc.base + "/v1/completions", R"({"prompt":"x","max_tokens":4,"guided_json":{"type":"integer","minimum":1,"maximum":10}})", &st);
+        expect(st == 200, "server: number limits with a grammar checker that cannot start: served without them, try " + std::to_string(i + 1) + " (" +
+                              std::to_string(st) + ")");
+      }
+    }
     // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
     // is built in, 400 with the reason otherwise
     const bool xg = text::xgrammar_available();

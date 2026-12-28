@@ -7,15 +7,15 @@
 namespace xenithium::server {
 
 SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compile &compile) {
-  const bool single = lane != Lane::open;
+  const bool bounded = lane != Lane::open;
   bool &running = running_[static_cast<size_t>(lane)];
   const auto until = std::chrono::steady_clock::now() + max_wait_;
   std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
     if (const auto it = specs_.find(key); it != specs_.end()) return {.spec = it->second, .err = {}};
     if (const auto it = failed_.find(key); it != failed_.end()) return {.spec = nullptr, .err = it->second};
-    if (!compiling_.contains(key) && !(single && running)) break;
-    if (!single) {
+    if (!compiling_.contains(key) && !(bounded && running)) break;
+    if (!bounded) {
       done_.wait(lk);
     } else if (std::chrono::steady_clock::now() >= until) {
       return {.spec = nullptr, .err = "another grammar is still compiling; retry later", .busy = true};
@@ -24,7 +24,7 @@ SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compil
     }
   }
   compiling_.insert(key);
-  if (single) running = true;
+  if (bounded) running = true;
   lk.unlock();
 
   Result r;
@@ -35,7 +35,7 @@ SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compil
     out_of_memory = true;
     r.err = "out of memory";
   } catch (const Retry &e) {
-    r.busy = true;
+    r.busy = r.undecided = true;
     r.err = e.what();
   } catch (const std::exception &e) {
     r.err = e.what();
@@ -46,7 +46,7 @@ SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compil
 
   lk.lock();
   compiling_.erase(key);
-  if (single) running = false;
+  if (bounded) running = false;
   if (r.spec) {
     if (specs_.size() >= kMaxEntries) specs_.clear();
     specs_.emplace(key, r.spec);

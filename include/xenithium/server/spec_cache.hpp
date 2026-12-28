@@ -3,6 +3,7 @@
 // told to retry, and the other prepare threads keep serving.
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -36,6 +37,7 @@ class SpecCache {
     Spec spec;         // null: err says why
     std::string err;
     bool busy = false;  // the wait ran out (not Lane::open) or a Retry: the same request may work later
+    bool undecided = false;  // busy by a Retry: the compile could not judge its source (no wait ran out)
   };
 
   explicit SpecCache(std::chrono::milliseconds max_wait = std::chrono::seconds(2)) : max_wait_(max_wait) {}
@@ -52,7 +54,7 @@ class SpecCache {
   std::unordered_map<std::string, Spec> specs_;
   std::unordered_map<std::string, std::string> failed_;  // key -> its error
   std::unordered_set<std::string> compiling_;
-  bool running_[3] = {};  // by lane; not kept for open
+  std::array<bool, static_cast<size_t>(Lane::limits) + 1> running_{};  // by lane (Lane::open never waits: unused)
 };
 
 }  // namespace xenithium::server
