@@ -65,20 +65,30 @@ std::vector<std::string> tool_names(const Value *schemas) {
 
 // The template's call examples are all namespaced (`tool.function`), so for a plain function tool Muse sometimes
 // invents a namespace: `bash.bash`, `functions.bash`. A name the request does not offer whose part after the last
-// '.' is a plain tool it does offer is that tool. Offered names (namespaced ones too) are kept as they are.
+// '.' is a plain tool it does offer is that tool (that part has no '.', so it can only match a plain tool). Offered
+// names (namespaced ones too) are kept as they are.
 std::string resolve_name(std::string name, const std::vector<std::string> &names) {
-  if (names.empty() || std::find(names.begin(), names.end(), name) != names.end()) return name;
+  if (names.empty() || std::ranges::find(names, name) != names.end()) return name;
   const size_t dot = name.rfind('.');
   if (dot == npos || dot + 1 >= name.size()) return name;
   std::string tail = name.substr(dot + 1);
-  if (tail.find('.') == npos && std::find(names.begin(), names.end(), tail) != names.end()) return tail;
-  return name;
+  return std::ranges::find(names, tail) != names.end() ? tail : name;
+}
+
+// A name as the template writes it in an attribute (esc_attr).
+std::string unescaped(std::string s) {
+  constexpr std::pair<std::string_view, std::string_view> kEntities[] = {
+      {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&amp;", "&"}};  // &amp; last
+  for (const auto &[from, to] : kEntities)
+    for (size_t i = s.find(from); i != npos; i = s.find(from, i + to.size())) s.replace(i, from.size(), to);
+  return s;
 }
 
 // One `<atem:invoke ...>...</atem:invoke>` block -> qwen3_xml for the inner parser.
 std::string to_qwen_xml(std::string_view block, const std::vector<std::string> &names) {
   const size_t open_end = block.find('>');
   if (open_end == npos) return {};
+  // not unescaped here: the name goes into qwen3_xml markup, where a decoded '>' would end the tag
   const std::string name = resolve_name(name_attr(block.substr(0, open_end + 1)), names);
   if (name.empty()) return {};
 
@@ -101,15 +111,6 @@ std::string to_qwen_xml(std::string_view block, const std::vector<std::string> &
   }
   out += "</function></tool_call>";
   return out;
-}
-
-// A name as the template writes it in an attribute (esc_attr).
-std::string unescaped(std::string s) {
-  constexpr std::pair<std::string_view, std::string_view> kEntities[] = {
-      {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&amp;", "&"}};  // &amp; last
-  for (const auto &[from, to] : kEntities)
-    for (size_t i = s.find(from); i != npos; i = s.find(from, i + to.size())) s.replace(i, from.size(), to);
-  return s;
 }
 
 // The generation prompt already supplied "<|start|>assistant" for the first recipient.
@@ -242,13 +243,15 @@ class MuseParser final : public text::OutputParser {
     const size_t gt = s.find('>', at);
     return gt == npos ? std::string() : unescaped(name_attr(s.substr(at, gt - at + 1)));
   }
+  // A tool the request offers (a function tool, or `ns.fn` of a namespace tool), after resolve_name.
+  bool offered(const std::string &name) const { return std::ranges::find(names_, resolve_name(name, names_)) != names_.end(); }
   // After an "</atem:invoke>": only the wrapper's end, then the message's end or a call to an offered tool.
   bool call_ends(std::string_view s, size_t i) const {
     for (const std::string_view wrapper : {kCallsClose, kCallsOpen})
       if (i = skip_space(s, i); starts_with(s.substr(i), wrapper)) i += wrapper.size();
     i = skip_space(s, i);
     if (i == s.size() || (cut_ && starts_with(kCallsClose, s.substr(i)))) return true;
-    return starts_with(s.substr(i), kInvokeOpen) && function(resolve_name(tag_name(s, i), names_));
+    return starts_with(s.substr(i), kInvokeOpen) && offered(tag_name(s, i));
   }
   // From the "<atem:parameter" at i: only parameters without markup in their values, then the call's end. Else where it stops.
   bool only_parameters(std::string_view s, size_t i, size_t &stop) const {
@@ -285,7 +288,7 @@ class MuseParser final : public text::OutputParser {
   void read_calls(bool ended, std::vector<text::Delta> &out) {
     const std::string_view s = buf_;
     const size_t closed = s.rfind(kParamClose);  // no value ends after it
-    size_t pos = 0, close = 0;
+    size_t pos = 0, invoke_close = 0;  // the call's "</atem:invoke>", found once and kept while pos stays before it
     for (size_t at = s.find(kInvokeOpen); at != npos; at = s.find(kInvokeOpen, pos)) {
       const size_t gt = s.find('>', at);
       if (gt == npos) return;
@@ -295,11 +298,11 @@ class MuseParser final : public text::OutputParser {
       const Value *fn = function(name);
       Value args = Value::object();
       for (;;) {
-        if (close < pos || close == 0) close = s.find(kInvokeClose, pos);  // kept: a call has many parameters
-        if (close == npos) return;                                         // cut off
-        const size_t p = s.substr(0, close).find(kParamOpen, pos);
+        if (invoke_close < pos) invoke_close = s.find(kInvokeClose, pos);
+        if (invoke_close == npos) return;  // cut off
+        const size_t p = s.substr(0, invoke_close).find(kParamOpen, pos);
         if (p == npos) {
-          pos = close + kInvokeClose.size();
+          pos = invoke_close + kInvokeClose.size();
           break;
         }
         const size_t from = s.find('>', p);
@@ -308,7 +311,7 @@ class MuseParser final : public text::OutputParser {
         if (closed == npos || closed < from) {
           // a complete call whose last value was never closed: the call without that value (the client can say what is missing)
           if (cut_) return;
-          pos = close + kInvokeClose.size();
+          pos = invoke_close + kInvokeClose.size();
           break;
         }
         const size_t end = value_end(s, from + 1, key, args, fn, ended);

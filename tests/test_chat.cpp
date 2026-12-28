@@ -291,6 +291,11 @@ void muse_cases() {
   // a name the request does not offer at all stays as the model wrote it (no schema types its arguments)
   recovery_case(*fmt, "muse/namespace_unknown", true, &tools, plan + namespaced_call("tools.grep"),
                 want_of("Check.", "", {{"tools.grep", R"({"cmd": "echo assistant to=self", "n": "3"})"}}));
+  {  // a reply without message headers resolves the invented namespace too
+    std::string legacy = call;
+    legacy.replace(legacy.find("\"shell\""), 7, "\"shell.shell\"");
+    recovery_case(*fmt, "muse/namespace_legacy", true, &tools, "plan" + legacy, want_of("plan\n", "", {{"shell", args}}));
+  }
 
   recovery_case(*fmt, "muse/cutoff", true, &tools, " to=self", want_of("", "", {}));
   recovery_case(*fmt, "muse/no_tools", true, nullptr, shell + "<|eom|>" + answer, want_of("", "Done.", {}));
@@ -336,6 +341,21 @@ void muse_cases() {
   recovery_case(*fmt, "muse/two_calls_in_one_message", true, &files,
                 to_write + invoke("shell", param("cmd", "a")) + "\n" + invoke("shell", param("cmd", "b")) + eot,
                 want_of("", "", {{"shell", R"({"cmd": "a"})"}, {"shell", R"({"cmd": "b"})"}}));
+  // a value that quotes the markup, then a second call under an invented namespace: that call still ends the value
+  recovery_case(*fmt, "muse/quoted_value_then_namespaced_call", true, &files,
+                to_write + invoke("write", param("path", "a.md") + param("content", "Use:\n" + invoke("demo", param("m", "1")))) + "\n" +
+                    invoke("shell.shell", param("cmd", "ls")) + eot,
+                want_of("", "", {{"write", write_of("Use:\n" + invoke("demo", param("m", "1")), false)}, {"shell", R"({"cmd": "ls"})"}}));
+  {  // the same before a call to a namespace tool's function (`fs.ls`): an offered name, so it ends the value too
+    json::Value with_ns;
+    check(json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}},
+                          {"type":"namespace","name":"fs","tools":[{"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"dir":{"type":"string"}}}}}]}])",
+                      with_ns), "Muse namespace tools");
+    recovery_case(*fmt, "muse/quoted_value_then_namespace_tool", true, &with_ns,
+                  to_write + invoke("write", param("path", "a.md") + param("content", "Use:\n" + invoke("demo", param("m", "1")))) + "\n" +
+                      invoke("fs.ls", param("dir", "src")) + eot,
+                  want_of("", "", {{"write", write_of("Use:\n" + invoke("demo", param("m", "1")), false)}, {"fs.ls", R"({"dir": "src"})"}}));
+  }
   json::Value level;
   check(json::parse(R"([{"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"level":{"type":"string","enum":["low","high"]},"n":{"type":"integer"}}}}}])", level), "Muse enum tool");
   recovery_case(*fmt, "muse/typed_value_on_its_own_line", true, &level,
