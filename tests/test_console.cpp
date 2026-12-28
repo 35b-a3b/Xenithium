@@ -237,10 +237,11 @@ struct StubEngine {
 
 volatile sig_atomic_t g_stub_stop = 0;
 
-// --stub-engine PORT: the engine a fake start script runs; serves until SIGTERM. It names itself as the server does
-// (/proc/PID/comm "xenithium-serve"), so the launchers' search for a running server finds it.
+// --stub-engine PORT: the engine a fake start script runs; serves until SIGTERM. The console knows a running server by
+// the name its argv[0] carries and takes its model from the --settings file on its command line, so the start script
+// passes this binary under the server's name with that flag (LifecycleRig); the name is not set here.
 int run_stub_engine(int port) {
-  prctl(PR_SET_NAME, "xenithium-serve");
+  prctl(PR_SET_NAME, "xenithium-serve");  // what top and pgrep show, as the server's main does
   struct sigaction sa {};
   sa.sa_handler = [](int) { g_stub_stop = 1; };
   sigaction(SIGTERM, &sa, nullptr);
@@ -990,6 +991,8 @@ struct LifecycleRig {
   fs::path dir = scratch_dir("lifecycle");
   int engine_port = free_port();
   LifecycleRig() {
+    // The exec line is scripts/start-server.sh's shape: the server's name in argv[0] and its settings file as
+    // --settings, which is how the console names a running server and finds the model it runs.
     write_file(dir / "root/scripts/start-server.sh",
                "# The console test's start script: the stub engine on the settings' port, or a start that fails.\n"
                "port=$(sed -n 's/^XEN_PORT=//p' \"$SERVE_ENV\")\n"
@@ -997,7 +1000,7 @@ struct LifecycleRig {
                "lines=$(grep -c '^XEN_ADMIN_TOKEN=\\|^XEN_PRESET_NAME=' \"$SERVE_ENV\")\n"
                "echo \"start-server: the stub engine on $port, preset '${XEN_PRESET_NAME:-}', admin token ${XEN_ADMIN_TOKEN:+set}, "
                "$lines file lines for them\"\n"
-               "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\"\n");
+               "exec -a xenithium-server \"$CONSOLE_TEST_STUB\" --settings \"$SERVE_ENV\" --stub-engine \"$port\"\n");
     write_file(dir / "models/stubmodel/config.json", R"({"model_type":"console_test"})");
     // A settings file is the model's by its XEN_MODEL line.
     write_file(dir / "envs/stubmodel.env", "XEN_MODEL=" + (dir / "models/stubmodel").string() + "\nXEN_STUB=1\nXEN_HOST=127.0.0.1\nXEN_PORT=" + std::to_string(engine_port) + "\n");
@@ -1148,8 +1151,16 @@ void test_adopt() {
 
 }  // namespace
 
+// The stub engine's port from a start script's command line, which carries the server's own flags as well (--settings);
+// -1 says this is a test run, not the engine a start script was asked to serve.
+static int stub_engine_port(int argc, char **argv) {
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::string(argv[i]) == "--stub-engine") return std::atoi(argv[i + 1]);
+  return -1;
+}
+
 int main(int argc, char **argv) {
-  if (argc == 3 && std::string(argv[1]) == "--stub-engine") return run_stub_engine(std::atoi(argv[2]));
+  if (const int stub_port = stub_engine_port(argc, argv); stub_port >= 0) return run_stub_engine(stub_port);
   setenv("XEN_ADMIN_TOKEN", kAdminToken, 1);
   unsetenv("XEN_CONSOLE_TOKEN");
   unsetenv("XEN_CONSOLE_AUTH");
