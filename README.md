@@ -480,6 +480,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
 | 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers and how a release is made |
+| 🤝 [Contributing](CONTRIBUTING.md) | Rules for pull requests, and the skill each kind of change must follow (new models, kernels, settings, docs) |
 
 ---
 
