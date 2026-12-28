@@ -469,8 +469,12 @@ Value muse_raw_parameter(const std::string &begin, const Value &name) {
 
 // `pattern` for a whole value, or empty when it is not enforced: JSON Schema finds a pattern anywhere in the text, the
 // grammar matches all of it, so only one tied to both ends; and only syntax that means the same in both.
+// A pattern is taken up to kWholePatternMostBytes; a count above kWholePatternMostCount ("{65}") compiles for a second and
+// more.
+constexpr size_t kWholePatternLeastBytes = 3, kWholePatternMostBytes = 256;  // "^.$" is the shortest tied to both ends
+constexpr int kWholePatternMostCount = 64;
 std::string whole_value_pattern(const std::string &p) {
-  if (p.size() < 3 || p.size() > 256 || p.front() != '^' || p.back() != '$') return {};
+  if (p.size() < kWholePatternLeastBytes || p.size() > kWholePatternMostBytes || p.front() != '^' || p.back() != '$') return {};
   int depth = 0;
   bool set = false;
   for (size_t i = 1; i + 1 < p.size(); ++i) {
@@ -492,7 +496,7 @@ std::string whole_value_pattern(const std::string &p) {
       int count = 0;
       for (; i + 1 < p.size() && p[i] != '}'; ++i) {
         count = std::isdigit(static_cast<unsigned char>(p[i])) ? count * 10 + (p[i] - '0') : 0;
-        if (count > 64) return {};
+        if (count > kWholePatternMostCount) return {};
       }
     } else if (c == '^' || c == '$' || (c == '|' && depth == 0)) {  // "^a|b$" is not tied to both ends
       return {};
@@ -501,16 +505,16 @@ std::string whole_value_pattern(const std::string &p) {
   return depth == 0 && !set ? p : std::string();
 }
 
-// A string's `pattern`, or its length up to 4 characters (codes): the masks near a higher limit take 20 ms and more. Null:
-// no rule on the text, or one that is not enforced.
+// A string's `pattern`, or its length up to kMuseMostEnforcedChars characters (codes): near a higher limit each token's
+// mask took 15 to 30 ms on two B70 cards. Null: no rule on the text, or one that is not enforced.
+constexpr int kMuseMostEnforcedChars = 4;
 Value muse_limited_text(const Value &schema) {
-  constexpr int kMostChars = 4;
   if (const std::string *p = schema.get_string("pattern")) {
     const std::string whole = whole_value_pattern(*p);
     return whole.empty() ? Value() : pattern(whole.c_str());
   }
   const Value *most = schema.get("maxLength"), *least = schema.get("minLength");
-  if (!most || !most->is_int() || most->num < 0 || most->num > kMostChars) return Value();
+  if (!most || !most->is_int() || most->num < 0 || most->num > kMuseMostEnforcedChars) return Value();
   const int to = static_cast<int>(most->num), from = least && least->is_int() && least->num > 0 && least->num <= to ? static_cast<int>(least->num) : 0;
   return pattern(("[\\s\\S]{" + std::to_string(from) + "," + std::to_string(to) + "}").c_str());
 }

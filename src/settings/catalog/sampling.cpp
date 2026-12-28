@@ -96,6 +96,9 @@ constexpr Setting kEntries[] = {
          "`off`  calls as the model writes them\n"
          "\n"
          "Not covered: a call written without <tool_call>, or one inside the reasoning that does not go on with <function=. The parser still reads those.\n"
+         "Note (Muse): its own call markup (<atem:invoke>); the grammar holds the whole reply, every message header included, and even at "
+         "`syntax` a call names an offered tool. With tool_choice required and thinking off the model writes its own calls under this "
+         "grammar, and with a format of its own beside the tools the reply is either calls or the answer in that format.\n"
          "Gives: + no malformed markup in the calls it covers (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
          "grammar compile per distinct tool list (cached).\n"
          "Output: changes for tool calls the model would have written malformed."},
