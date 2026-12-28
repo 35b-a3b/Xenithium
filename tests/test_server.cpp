@@ -4514,6 +4514,158 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     expect(ss && s_good == 5 && s_bad == 5, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
                                                 std::to_string(s_bad) + "/5 broken markups refused (a JSON-style call and other spacing too)" + (ss ? swhy : " [" + terr + "]"));
   }
+  {  // Muse's tool grammar follows the reply's messages: a header names self, commentary, user or an offered tool
+    json::Value tl;
+    json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"kind":{"type":"string","enum":["a","b"]}},"required":["path","content"],"additionalProperties":false}}},
+                    {"type":"function","function":{"name":"now"}}])", tl);
+    auto P = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
+    auto C = [](const std::string &n, const std::string &b) {
+      return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n" + b + "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string next = "<|eom|><|start|>assistant", self = " to=self<|message|>Plan <atem:invoke name=\"x\"> to=foo." + next,
+                      two = P("path", "a") + P("content", "x < y </b>\n"),
+                      quote = "See\n<atem:function_calls>\n<atem:invoke name=\"demo\">\n" + P("m", "1") + "</atem:invoke>\n</atem:function_calls>\ndone";
+    // the markers are special tokens; this vocabulary has others in their places
+    const int32_t message = tok.token_id("<|im_start|>");
+    const auto mapped = [](std::string x) {
+      for (const auto &[from, to] : {std::pair<std::string, std::string>{"<|message|>", "<|im_start|>"}, {"<|eom|>", "<|vision_start|>"}, {"<|start|>", "<|vision_end|>"}, {"[^ems<]", "[^iv<]"}})  // the last: their first letters
+        for (size_t at; (at = x.find(from)) != std::string::npos;) x.replace(at, from.size(), to);
+      return x;
+    };
+    std::string e;
+    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message, tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>")}, e);
+    if (!mv) return expect(false, label + ": Muse's markers in the vocabulary [" + e + "]");
+    struct Case { std::string text; bool syntax, strict; };
+    const Case cases[] = {{" to=user<|message|>Hi, to=bash <b>", true, true},
+                          {self + " to=user<|message|>Hi", true, true},
+                          {self + C("write", two), true, true},
+                          {C("now", "") + next + C("write", two), true, true},
+                          {C("write", P("mode", "420") + P("path", "a") + P("kind", "b") + P("content", "c")), true, true},
+                          {C("write", P("path", "a") + P("content", quote) + P("mode", "1")) + next + " to=user<|message|>ok", true, true},
+                          {self + C("bash", ""), false, false},
+                          {C("write.write", two), false, false},
+                          {" to=now<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n", false, false},
+                          {" to=write<|message|>{\"path\": 1}", false, false},
+                          {C("write", P("path", "a") + "oops"), false, false},
+                          {C("write", P("path", "a")), true, false},
+                          {C("write", two + P("mode", "abc")), true, false},
+                          {C("write", two + P("kind", "z")), true, false},
+                          {C("write", two + P("file", "z")), true, false}};
+    int right = 0;
+    std::string why;
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict))), -1, e);
+      for (const Case &c : cases) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++right;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+    {  // a marker is its token, not the same characters in ordinary ones
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, false))), -1, e);
+      std::vector<int32_t> ids = tok.encode(" to=user");
+      const size_t n = ids.size();
+      for (const int32_t t : tok.encode_data(mapped("<|message|>Hi"))) ids.push_back(t);
+      const auto w = spec ? text::walk_xgrammar(*spec, ids) : text::XgrammarWalk{};
+      expect(spec && w.first_rejected == static_cast<int>(n), label + ": Muse, a marker spelled out in ordinary tokens is refused (at " + std::to_string(w.first_rejected) + " of " + std::to_string(n) + ")");
+    }
+    {  // the rules of a string: null among the choices, a length, a pattern tied to both ends (others are not enforced)
+      struct Rule { const char *schema; std::vector<const char *> good, bad; };
+      const Rule rules[] = {{R"({"type":["string","null"],"enum":["red",null]})", {"red", "null"}, {"blue", "", "redd"}},
+                            {R"({"type":"string","maxLength":4})", {"", "a", "a<b>", "\u00e4\u00f6\u00fc\u4e16", "</b>"}, {"abcde", "\u00e4\u00f6\u00fc\u4e16x"}},
+                            {R"({"type":"string","minLength":2,"maxLength":2})", {"DE", "\U0001F600\U0001F600"}, {"D", "DEU", ""}},
+                            {R"({"type":"string","maxLength":5})", {"abcde", "abcdef"}, {}},
+                            {R"({"type":"string","pattern":"^.{1,200}$"})", {"", "x"}, {}},
+                            {R"({"type":"string","maxLength":100000})", {"abc", "see <atem:invoke name=\"x\"> there"}, {}},
+                            {R"({"type":"string","pattern":"^[A-Z]{2}-\\d+$"})", {"AB-1", "XY-2024"}, {"ab-1", "AB-", "AB-1x", "xAB-1"}},
+                            {R"({"type":"string","pattern":"^(?:a|b)\\$$"})", {"a$", "b$"}, {"a", "c$"}},
+                            {R"({"type":"string","pattern":"[0-9]"})", {"room 5", "none"}, {}},
+                            {R"({"type":"string","pattern":"^a|b$"})", {"ax", "xb"}, {}},
+                            {R"({"type":"string","pattern":"^(?=.*x)[a-z]+$"})", {"axb", "ab"}, {}},
+                            {R"({"type":"string","pattern":"^\\bab\\b$"})", {"ab", "cd"}, {}},
+                            {R"({"type":"string","pattern":"^ab\\$"})", {"xab$", "ab$"}, {}}};
+      int good = 0, all = 0;
+      why.clear();
+      for (const Rule &r : rules) {
+        json::Value one;
+        json::parse(std::string(R"([{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"s":)") + r.schema + R"(},"required":["s"]}}}])", one);
+        const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(one, false, true))), -1, e);
+        for (const bool fits : {true, false})
+          for (const char *v : fits ? r.good : r.bad) {
+            const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(C("t", P("s", v))))) : text::XgrammarWalk{};
+            ++all;
+            if (spec && (w.first_rejected < 0 && w.complete) == fits) ++good;
+            else why += std::string(" [") + r.schema + " " + v + "]";
+          }
+      }
+      expect(good == all, label + ": Muse, the rules of a string: " + std::to_string(good) + "/" + std::to_string(all) + " values judged right" + why + " [" + e + "]");
+    }
+    // parallel_tool_calls false: the same messages, and the reply ends with its first call
+    const Case single[] = {{" to=user<|message|>Hi", true, true},
+                           {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},
+                           {C("write", two), true, true},
+                           {C("now", ""), true, true},
+                           {C("now", "") + next + C("write", two), false, false},
+                           {self + C("now", "") + next + C("now", ""), false, false},
+                           {C("now", "") + next + " to=user<|message|>ok", false, false},
+                           {self + C("bash", ""), false, false},
+                           {self + C("write", P("path", "a")), true, false}};
+    int one = 0;
+    why.clear();
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict))), -1, e);
+      for (const Case &c : single) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++one;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
+    // a format beside the tools: reasoning, then the answer in the format, or calls and no answer
+    const std::string answer = " to=user<|message|>";
+    struct Either { std::string text; bool many, one; };  // answers: right only where one is allowed
+    const Either either[] = {{answer + "{\"a\":1}", true, true},
+                             {self + answer + "{\"a\":1}", true, true},
+                             {self + C("write", two), true, true},
+                             {C("now", ""), true, true},
+                             {C("now", "") + next + C("write", two), true, false},
+                             {C("now", "") + next + self + C("write", two), true, false},
+                             {C("now", "") + next + self, false, false},
+                             {answer + "Hi", false, false},
+                             {answer, false, false},
+                             {self + answer + "{\"b\":1}", false, false},
+                             {C("now", "") + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look." + next + C("now", ""), true, true},
+                             {self + " to=commentary<|message|>I look." + next + self + C("write", two), true, true},
+                             {" to=commentary<|message|>I look." + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look.", false, false},
+                             {self, false, false}};
+    int kept = 0;
+    why.clear();
+    const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
+    for (const auto [many, may_answer] : {std::pair{true, true}, {false, true}, {true, false}, {false, false}}) {  // no answer: tool_choice required
+      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false, may_answer))), -1, e);
+      if (!inner || !reply) break;
+      const auto spec = text::answer_or_calls_constraint(inner, reply, message, eos);
+      for (const Either &c : either) {
+        auto w = spec->start();
+        bool good = true;
+        for (const int32_t t : tok.encode(mapped(c.text))) {
+          auto twin = w->clone();
+          good = good && twin && core::mask_allows(w->allowed(), t) && twin->try_accept(t);
+          if (!good) break;
+          w->accept(t);
+          const uint64_t *m1 = w->allowed(), *m2 = twin->allowed();
+          for (size_t k = 0; good && k < static_cast<size_t>((vocab + 63) / 64); ++k) good = !m1 == !m2 && (!m1 || m1[k] == m2[k]);
+        }
+        good = good && !w->failed() && core::mask_allows(w->allowed(), eos);
+        if (good == ((many ? c.many : c.one) && (may_answer || c.text.find(answer) == std::string::npos))) ++kept;
+        else why += std::string(many ? " [many " : " [one ") + (may_answer ? "" : "required ") + c.text.substr(0, 70) + "]";
+      }
+    }
+    expect(kept == 4 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools, or a call required: " + std::to_string(kept) + "/" + std::to_string(4 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
+  }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";
     std::string e1, e2;

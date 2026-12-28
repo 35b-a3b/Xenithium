@@ -147,6 +147,13 @@ class ChatFormat {
     (void)tools, (void)parallel_calls, (void)strict;
     return {};
   }
+  // For a request with a format of its own beside its tools: the reply up to the answer's text (which the format then
+  // constrains, answer_or_calls_constraint), or calls and no answer. answer false: calls only (tool_choice required). Null:
+  // this chat format's replies have no such form.
+  virtual json::Value calls_or_answer_grammar(const json::Value &tools, bool parallel_calls, bool strict, bool answer) const {
+    (void)tools, (void)parallel_calls, (void)strict, (void)answer;
+    return {};
+  }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

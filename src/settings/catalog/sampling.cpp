@@ -86,7 +86,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_TOOL_GRAMMAR", .flag = "--tool-grammar", .label = "Constrain tool calls", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kToolGrammarChoices}, .bind = bind<&serve::Options::tool_grammar>(), .value_hint = "off|syntax|strict",
      .stub_reads = true,
-     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8; a build with xgrammar): a "
+     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8, Muse; a build with xgrammar): a "
          "call is constrained once the model starts one. Text and reasoning stay free. A request's tool_grammar (\"off\" / \"syntax\" / "
          "\"strict\", or true = strict / false = off) overrides it.\n"
          "\n"

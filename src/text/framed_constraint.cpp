@@ -106,7 +106,62 @@ class FramedSpec final : public core::ConstraintSpec {
   std::shared_ptr<const MessageFrame> frame_;
 };
 
+class AnswerOrCalls final : public core::TokenConstraint {
+ public:
+  AnswerOrCalls(std::unique_ptr<core::TokenConstraint> inner, std::unique_ptr<core::TokenConstraint> reply, int32_t message, int32_t end)
+      : inner_(std::move(inner)), reply_(std::move(reply)), message_(message), end_(end) {}
+
+  const uint64_t *allowed() override { return now().allowed(); }
+  void accept(int32_t token) override {
+    now().accept(token);
+    follow(token);
+  }
+  bool try_accept(int32_t token) override {
+    if (!now().try_accept(token)) return false;
+    follow(token);
+    return true;
+  }
+  bool failed() const override { return now().failed(); }
+  std::string failure() const override { return now().failure(); }
+  void forced(std::vector<int32_t> &out, int max) override { now().forced(out, max); }
+  std::unique_ptr<core::TokenConstraint> clone() const override {
+    std::unique_ptr<core::TokenConstraint> inner = inner_->clone(), reply = reply_->clone();
+    if (!inner || !reply) return nullptr;
+    auto c = std::make_unique<AnswerOrCalls>(std::move(inner), std::move(reply), message_, end_);
+    c->answer_ = answer_;
+    return c;
+  }
+
+ private:
+  core::TokenConstraint &now() const { return answer_ ? *inner_ : *reply_; }
+  void follow(int32_t token) {
+    if (answer_ || token != message_ || reply_->failed()) return;
+    const uint64_t *mask = reply_->allowed();
+    answer_ = mask && core::mask_allows(mask, end_);
+  }
+
+  std::unique_ptr<core::TokenConstraint> inner_, reply_;
+  int32_t message_, end_;
+  bool answer_ = false;  // in the answer's text
+};
+
+class AnswerOrCallsSpec final : public core::ConstraintSpec {
+ public:
+  AnswerOrCallsSpec(std::shared_ptr<const core::ConstraintSpec> inner, std::shared_ptr<const core::ConstraintSpec> reply, int32_t message, int32_t end)
+      : inner_(std::move(inner)), reply_(std::move(reply)), message_(message), end_(end) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<AnswerOrCalls>(inner_->start(), reply_->start(), message_, end_); }
+
+ private:
+  std::shared_ptr<const core::ConstraintSpec> inner_, reply_;
+  int32_t message_, end_;
+};
+
 }  // namespace
+
+std::shared_ptr<const core::ConstraintSpec> answer_or_calls_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                       std::shared_ptr<const core::ConstraintSpec> reply, int32_t message, int32_t end) {
+  return std::make_shared<AnswerOrCallsSpec>(std::move(inner), std::move(reply), message, end);
+}
 
 std::shared_ptr<const core::ConstraintSpec> frame_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
                                                              std::shared_ptr<const MessageFrame> frame) {

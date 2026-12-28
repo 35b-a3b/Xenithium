@@ -26,4 +26,10 @@ struct MessageFrame {
 [[nodiscard]] std::shared_ptr<const core::ConstraintSpec> frame_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
                                                                            std::shared_ptr<const MessageFrame> frame);
 
+// `reply` (ChatFormat::calls_or_answer_grammar) until it may end right after the token `message`: that was the answer's
+// header, and `inner` constrains the rest. A reply that calls tools never gets there. `end` is a token that ends a reply.
+[[nodiscard]] std::shared_ptr<const core::ConstraintSpec> answer_or_calls_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                                     std::shared_ptr<const core::ConstraintSpec> reply,
+                                                                                     int32_t message, int32_t end);
+
 }  // namespace xenithium::text

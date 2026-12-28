@@ -2511,6 +2511,8 @@ struct Server::Impl final : core::EventSink {
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
     XgRequest xg;
+    std::string calls_only;       // tool_choice required in the chat format's own calls (the JSON when that has no grammar in time)
+    std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
@@ -2822,10 +2824,14 @@ struct Server::Impl final : core::EventSink {
           s.set("items", items);
           if (!defs.obj.empty()) s.set("$defs", defs);
           constraint_schema = s;
+          // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
+          // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
+          if (frame && !thinking && text::xgrammar_available())
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, true, false); tag.is_object()) calls_only = json::dump(tag);
         }
         constrained = true;
         raw_choice = false;
-      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is well-formed
         // (syntax), or also one of the offered tools with its parameters' names and types (strict)
         // (ChatFormat::tool_call_grammar); text and reasoning stay free
@@ -2836,16 +2842,20 @@ struct Server::Impl final : core::EventSink {
             level = tg->str == "off" ? 0 : tg->str == "syntax" ? 1 : 2;
           else return send_error({400, "tool_grammar is \"off\", \"syntax\", \"strict\", true (strict) or false (off)", "BadRequestError", "tool_grammar"});
         }
-        if (level > 0)
+        if (constrained || xg.on) {  // a client's own structural tag says itself where calls go
+          if (frame && !(xg.on && xg.kind == text::XgrammarKind::structural_tag))
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, level == 2, true); tag.is_object()) calls_or_answer = json::dump(tag);
+        } else if (level > 0) {
           if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);
             xg.param = "tools";
             xg.server_chosen = true;
-            xg.client_text = level == 2;  // the offered tools' schemas; syntax is one fixed text
+            xg.client_text = level == 2 || frame;  // the offered tools' schemas (Muse: their names); else one fixed text
             constrained = true;
           }
+        }
       }
     } else {
       const Value* pv = r.get("prompt");
@@ -2905,13 +2915,22 @@ struct Server::Impl final : core::EventSink {
           }
     }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      const int32_t after = chat && thinking ? think_end : -1;
+      const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
+      const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
+      const int32_t after = chat && thinking && !headers ? think_end : -1;
       auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
         ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
         if (c.busy) e.retry_after_s = 1;
         return send_error(e);
       };
-      if (xg.on) {
+      SpecCache::Result own;
+      if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
+      if (own.spec) {
+        sp.constraint = own.spec;
+        forced = 0;  // read as any reply's calls
+      } else if (headers && !framed) {
+        // a reply that goes on inside a message has no header to follow: unconstrained
+      } else if (xg.on) {
         // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
         // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
         text::StartWith with;
@@ -2945,8 +2964,13 @@ struct Server::Impl final : core::EventSink {
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
       // no </think> to wait for: the format is the answer message's, after the reasoning message
-      if (frame && chat && thinking && prompt.size() >= frame_prompt.size() &&
-          std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin()))
+      bool either = false;
+      if (framed && !calls_or_answer.empty() && sp.constraint && !cfg.eos_ids.empty()) {
+        const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
+        if (c.busy) return refuse(c, "tools");
+        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, tok.token_id("<|message|>"), cfg.eos_ids.front());
+      }
+      if (framed && thinking && !headers && !either)
         sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
     }
     bool& echo = p.echo;
