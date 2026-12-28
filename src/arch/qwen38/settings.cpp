@@ -101,6 +101,7 @@ std::vector<st::Rule> backend_rules() {
   };
   return {
       declared("mtp.self-layer", {"XEN_MTP"}, "the checkpoint ships no MTP layer (self)", st::Stage::model),
+      declared("mtp.expert-set", {"XEN_MTP"}, "the MTP layer's routed experts are not all in one form, or fewer than the model's", st::Stage::model),
       declared("qsa-prefill-rows.batch", {"XEN_QSA_PREFILL_ROWS"}, "a multiple of the prompt attention's batch", st::Stage::value),
       declared("qsa-prefill.xmx-shape", {"XEN_QSA_PREFILL"}, "the integer-XMX prompt attention is not built for this KV and head group", st::Stage::plan),
       declared("drafter-model.dflash2", {"XEN_DRAFTER_MODEL"}, "config.json does not name DFlash2DraftModel", st::Stage::model),

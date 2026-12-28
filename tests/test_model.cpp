@@ -535,10 +535,10 @@ void mtp_expert_sets() {
   expect(checked(kE, all_bf16, kE, &error) == F::bf16, "mtp set: a block with every expert BF16 is a whole set (" + error + ")");
   expect(checked(kE, mixed, 2, &error) == F::int4_g32, "mtp set: only the target's experts are walked, so a shorter target reads what it needs (" + error + ")");
   error.clear();
-  expect(!checked(kE, mixed, kE, &error) && error.find("experts.2.gate_proj") != std::string::npos && error.find("2 of the model's 4") != std::string::npos,
+  expect(!checked(kE, mixed, kE, &error) && error.find("experts.2.gate_proj is BF16") != std::string::npos && error.find("2 of the model's 4") != std::string::npos,
          "mtp set: experts left in another form after expert 1 are refused naming the projection and the block's count (" + error + ")");
   error.clear();
-  expect(!checked(kE, short_set, kE, &error) && error.find("experts.3.gate_proj") != std::string::npos && error.find("3 of the model's 4") != std::string::npos,
+  expect(!checked(kE, short_set, kE, &error) && error.find("experts.3.gate_proj is nothing") != std::string::npos && error.find("3 of the model's 4") != std::string::npos,
          "mtp set: a block short of the target's expert count is refused naming the first missing expert (" + error + ")");
   fs::remove_all(dir);
 }

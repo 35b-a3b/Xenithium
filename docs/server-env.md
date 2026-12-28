@@ -618,6 +618,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `steering.one-card` | `XEN_Q38_TP`, `XEN_STEERING` | qwen38 | settings | `(XEN_STEERING set and XEN_Q38_TP not 1)` | activation steering runs on one card<br>fix: XEN_Q38_TP 1, or XEN_STEERING empty |
 | `tp-split.two-cards` | `XEN_TP_SPLIT`, `XEN_Q38_TP` | qwen38 | settings | `(XEN_TP_SPLIT not even and XEN_Q38_TP not 2)` | a split other than even is built for two cards (one card holds every expert whole, four cards take equal parts): set XEN_TP_SPLIT even, or XEN_Q38_TP 2 |
 | `mtp.self-layer` | `XEN_MTP` | qwen38 | model | checked by the server | the checkpoint ships no MTP layer (self) |
+| `mtp.expert-set` | `XEN_MTP` | qwen38 | model | checked by the server | the MTP layer's routed experts are not all in one form, or fewer than the model's |
 | `qsa-prefill-rows.batch` | `XEN_QSA_PREFILL_ROWS` | qwen38 | value | checked by the server | a multiple of the prompt attention's batch |
 | `qsa-prefill.xmx-shape` | `XEN_QSA_PREFILL` | qwen38 | plan | checked by the server | the integer-XMX prompt attention is not built for this KV and head group |
 | `drafter-model.dflash2` | `XEN_DRAFTER_MODEL` | qwen38 | model | checked by the server | config.json does not name DFlash2DraftModel |

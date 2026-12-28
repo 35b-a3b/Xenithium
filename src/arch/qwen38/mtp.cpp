@@ -134,7 +134,7 @@ MtpExpertFormat mtp_check_experts(const model::Checkpoint &ck, int experts) {
     for (const char *proj : kMtpProjections) {
       const std::optional<MtpExpertFormat> form = expert_form(ck, e, proj);
       if (form == format) continue;
-      throw std::runtime_error("qwen38 mtp: " + mtp_expert_name(e, proj, "") + " is " + form_word(form) +
+      throw std::runtime_error("qwen38 mtp: " + mtp_experts_prefix() + std::to_string(e) + "." + proj + " is " + form_word(form) +
                                ", while the MTP layer's expert 0 is " + format_word(format) + " (the block holds " +
                                std::to_string(experts_held(ck, format, experts)) + " of the model's " + std::to_string(experts) +
                                " routed experts): the drafter runs on the target's expert kernels, so all of them must be in one form; bake a "

@@ -401,6 +401,12 @@ void test_tp_split() {
          "the dense runtime's uneven-split refusal is a declared rule");
 }
 
+void test_mtp_expert_set_rule() {
+  const st::Rule &mtp_set = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::mtp_experts);
+  expect(mtp_set.id == "mtp.expert-set" && mtp_set.backend_checked && mtp_set.keys.front() == "XEN_MTP",
+         "the backend's refusal of an MTP layer's expert set is a declared rule, so the server ends on it as an option");
+}
+
 void test_unread_flags() {
   const st::Values values = {{"XEN_ATTN_SELECT", "512"}, {"XEN_DECODE_ATTN", "fast"}, {"XEN_SLOTS", "4"}};
   const std::vector<std::string> given = {"XEN_ATTN_SELECT", "XEN_SLOTS"};
@@ -680,6 +686,7 @@ int main() {
   test_refuses_and_warns();
   test_unsupported();
   test_tp_split();
+  test_mtp_expert_set_rule();
   test_unread_flags();
   test_flag_spelling();
   test_snapshot();
