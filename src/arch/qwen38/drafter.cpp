@@ -407,8 +407,10 @@ void Model::load_mtp(const std::string &dir) {
   MtpRequantError requant;
   const int I = cfg_.moe_inter;
   // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
-  // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config.
-  const MtpExpertFormat format = mtp_expert_format(ck);
+  // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config, and
+  // over all E of them before any is read, so a block that leaves experts in another form or stops short of E is
+  // refused here rather than as one missing tensor name part-way through the read below.
+  const MtpExpertFormat format = mtp_check_experts(ck, E);
   const bool drafter_fp8 = format == MtpExpertFormat::fp8;
   if (drafter_fp8 != cfg_.fp8_experts())
     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +

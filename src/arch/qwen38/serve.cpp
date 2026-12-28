@@ -81,13 +81,22 @@ std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const 
 }
 
 // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
-// refused before the load when the checkpoint has none.
-std::string mtp_dir_of(const serve::Options &o) {
-  if (o.mtp != "self") return o.mtp;
-  if (!model::Checkpoint::open(o.model_dir).find(std::string(kMtpLayer) + "mlp.gate.weight"))
+// refused before the load when the checkpoint has none. The layer's routed experts are checked as a set here too: the
+// drafter reads the target's expert count in the form its expert 0 shows, so an export that quantised only part of the
+// layer, or carried fewer experts than the target, is refused with its expert named instead of part-way through the
+// load as one missing tensor.
+std::string mtp_dir_of(const serve::Options &o, int target_experts) {
+  if (o.mtp.empty()) return {};
+  const std::string &dir = o.mtp == "self" ? o.model_dir : o.mtp;
+  const model::Checkpoint ck = model::Checkpoint::open(dir);
+  const bool has_layer = ck.find(std::string(kMtpLayer) + "mlp.gate.weight") != nullptr;
+  if (!has_layer) {
+    if (o.mtp != "self") return dir;  // a drafter folder of its own: its dense plan names the tensor it misses
     throw serve::OptionError(backend_rule(BackendRule::mtp_self),
                              "--mtp self: " + o.model_dir + " ships no MTP layer (no " + kMtpLayer + "* tensors); give the drafter's directory instead");
-  return o.model_dir;
+  }
+  static_cast<void>(mtp_check_experts(ck, target_experts));  // the check is the point; the drafter's load reads the form itself
+  return dir;
 }
 
 // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
@@ -185,7 +194,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.gdn_pf_a8 = o.prefill_w4 == "a8";  // the int4 GDN's prompt reads (--prefill-w4 exact / dequant: W4A16)
   mo.threads = o.threads;
   mo.steering = o.steering;  // one card only: the settings profile refuses more (steering.one-card)
-  mo.mtp_dir = mtp_dir_of(o);
+  mo.mtp_dir = mtp_dir_of(o, Config::parse(cfg).experts);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more

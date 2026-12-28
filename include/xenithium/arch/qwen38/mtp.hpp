@@ -65,6 +65,13 @@ enum class MtpExpertFormat {
 // Read from expert 0's gate_proj tensors; throws naming the tensors looked for when none is there.
 [[nodiscard]] MtpExpertFormat mtp_expert_format(const model::Checkpoint &ck);
 
+// The MTP layer's routed experts as one set, checked before any of them is read: `experts` is the target's expert
+// count, because the drafter runs on the target's expert kernels and blob layout. Returns the block's format. Throws
+// naming the first expert and projection the checkpoint does not carry in it, with how many experts the block holds
+// whole and the way out: a block that leaves some experts in another form, or stops short of the target's count, is
+// otherwise noticed part-way through the load as one missing tensor name.
+[[nodiscard]] MtpExpertFormat mtp_check_experts(const model::Checkpoint &ck, int experts);
+
 // One BF16 matrix [n][k] (k % 128 == 0) -> int4 g128 by AutoRound's symmetric round to nearest: per group of 128 the
 // larger of -min(0, w) and max(0, w) goes on code -8 (a tie goes to the negative side), s = fp16(that extreme / 8)
 // with the extreme's sign flipped, q = clamp(rne(w / s), -8, 7); a group whose scale is 0 in fp16 takes the smallest
