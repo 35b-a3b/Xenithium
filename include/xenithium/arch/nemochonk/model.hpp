@@ -17,6 +17,8 @@
 
 namespace xenithium::arch::nemochonk {
 
+class NemoVisionStore;
+
 inline constexpr int kMaxCards = 4;  // two or four cards
 
 enum class DraftHead { shared, int8, int4 };
@@ -79,6 +81,8 @@ class Model {
   };
 
   void begin_sequence(int slot);
+  void set_vision(NemoVisionStore *store);
+  NemoVisionStore *vision() const { return vis_; }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next_tok = -1);
   int32_t prefill_pick();
   void prefill_logits(std::vector<float> &row);
@@ -112,6 +116,8 @@ class Model {
   struct Scratch;
 
   void load_weights(const l0::Loader &loader, const std::string &model_dir, DraftHead draft_head);
+  const int32_t *vis_map(const int32_t *tokens, int n);
+  sycl::event embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, bf16 *out);
   void alloc_state_and_scratch();
   void exchange_index_rows(int rows, bool decode);
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
@@ -162,6 +168,8 @@ class Model {
 
   // Host-pinned token embeddings [vocab][hidden] BF16 (read by embed_gather over PCIe: tiny per step)
   bf16 *embed_host_ = nullptr;
+  NemoVisionStore *vis_ = nullptr;  // optional image rows; virtual ids are mapped before every host-token entry point
+  std::vector<int32_t> vis_buf_;
   // Host-pinned step/prefill metadata (event-tracked so host never overwrites in-flight H2D copies)
   int32_t *h_prefill_tokens_[2] = {};
   int32_t *h_mtp_tokens_[2] = {};
