@@ -86,7 +86,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_TOOL_GRAMMAR", .flag = "--tool-grammar", .label = "Constrain tool calls", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kToolGrammarChoices}, .bind = bind<&serve::Options::tool_grammar>(), .value_hint = "off|syntax|strict",
      .stub_reads = true,
-     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8; a build with xgrammar): a "
+     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8, Muse; a build with xgrammar): a "
          "call is constrained once the model starts one. Text and reasoning stay free. A request's tool_grammar (\"off\" / \"syntax\" / "
          "\"strict\", or true = strict / false = off) overrides it.\n"
          "\n"
@@ -96,6 +96,9 @@ constexpr Setting kEntries[] = {
          "`off`  calls as the model writes them\n"
          "\n"
          "Not covered: a call written without <tool_call>, or one inside the reasoning that does not go on with <function=. The parser still reads those.\n"
+         "Note (Muse): its own call markup (<atem:invoke>); the grammar holds the whole reply, every message header included, and even at "
+         "`syntax` a call names an offered tool. With tool_choice required and thinking off the model writes its own calls under this "
+         "grammar, and with a format of its own beside the tools the reply is either calls or the answer in that format.\n"
          "Gives: + no malformed markup in the calls it covers (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
          "grammar compile per distinct tool list (cached).\n"
          "Output: changes for tool calls the model would have written malformed."},

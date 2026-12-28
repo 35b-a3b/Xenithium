@@ -42,6 +42,7 @@
 #include "xenithium/server/spec_cache.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -2010,6 +2011,56 @@ struct ForcingSpec final : core::ConstraintSpec {
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
 };
 
+// A format that frames its reasoning and its answer as messages (Muse): the headers, free reasoning, then the inner constraint.
+void test_framed_constraint() {
+  class Only final : public core::TokenConstraint {  // allows token 40, then 41, ...
+   public:
+    const uint64_t *allowed() override { return mask_ = {uint64_t{1} << next_, 0}, mask_.data(); }
+    void accept(int32_t t) override { bad_ |= t != next_++; }
+    bool failed() const override { return bad_; }
+    std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Only>(*this); }
+
+   private:
+    std::vector<uint64_t> mask_;
+    int next_ = 40;
+    bool bad_ = false;
+  };
+  class OnlySpec final : public core::ConstraintSpec {
+   public:
+    std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Only>(); }
+  };
+  // 1 to, 2 =self, 3 =user, 4 <|message|>, 5 <|eom|>, 6 <|start|>, 7 assistant
+  const auto frame = std::make_shared<const text::MessageFrame>(
+      text::MessageFrame{.think = {1, 2, 4}, .answer = {1, 3, 4}, .end = 5, .next = {6, 7, 1, 3, 4}, .vocab = 100});
+  const auto spec = text::frame_constraint(std::make_shared<OnlySpec>(), frame);
+  const auto only = [](core::TokenConstraint &c, std::vector<int32_t> want) {
+    const uint64_t *m = c.allowed();
+    for (int32_t t = 0; m && t < 100; ++t)
+      if (core::mask_allows(m, t) != (std::find(want.begin(), want.end(), t) != want.end())) return false;
+    return m != nullptr;
+  };
+  auto c = spec->start();
+  bool ok = only(*c, {1}) && c->waiting_for() == -1 && c->try_accept(1) && only(*c, {2, 3}) && !c->try_accept(9) && c->try_accept(2) && only(*c, {4}) && c->try_accept(4);
+  expect(ok, "framed constraint: the reply opens with a message header");
+  ok = !c->allowed() && c->waiting_for() == 5 && c->starts_at(5) && !c->starts_at(4);
+  for (const int32_t t : {50, 1, 3, 4, 41}) c->accept(t);  // a header's words inside the reasoning are text
+  expect(ok && !c->allowed() && !c->failed(), "framed constraint: the reasoning is free");
+  c->accept(5);
+  std::vector<int32_t> f, f2;
+  c->forced(f, 16);
+  c->forced(f2, 2);
+  auto copy = c->clone();
+  ok = f == frame->next && f2 == std::vector<int32_t>({6, 7}) && copy;
+  for (const int32_t t : frame->next) ok = ok && only(*copy, {t}) && copy->try_accept(t);
+  expect(ok && only(*copy, {40}) && copy->try_accept(40) && only(*copy, {41}) && only(*c, {6}), "framed constraint: after it the answer's header, then the inner constraint; a copy walks alone");
+  auto direct = spec->start();
+  for (const int32_t t : {1, 3, 4}) direct->accept(t);
+  expect(only(*direct, {40}) && !direct->failed(), "framed constraint: an answer without reasoning is constrained from its first token");
+  auto off = spec->start();
+  off->accept(9);
+  expect(off->failed() && !off->failure().empty() && !off->allowed(), "framed constraint: a reply that leaves the headers fails with a reason");
+}
+
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
 // constraint_in_prompt: the system line naming the constraint (constraint_note / with_constraint_note)
@@ -2496,6 +2547,7 @@ void test_spec_cache() {
   });
   started.get_future().wait();
   const auto other = cache.get("other", Lane::single, good), same = cache.get("slow", Lane::single, good);
+  expect(cache.get("numbers", Lane::limits, good).spec == spec, "spec cache: a schema with number limits compiles beside a slow grammar");
   const bool open = cache.get("schema", Lane::open, good).spec == spec, cached = cache.get("a", Lane::single, good).spec == spec;
   release.set_value();
   slow.join();
@@ -4227,6 +4279,38 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   (void)computed;
 }
 
+// The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
+void test_unenforced_schema_rule() {
+  const auto rule = [](const char *text) {
+    json::Value s;
+    return json::parse(text, s) ? text::unenforced_schema_rule(s) : std::string("bad test schema");
+  };
+  int found = 0, total = 0;
+  for (const char *s : {R"({"not":{}})", R"({"if":{},"then":{}})", R"({"if":{},"else":{}})", R"({"allOf":[{},{}]})", R"({"properties":{"a":{"not":{}}}})", R"({"items":{"not":{}}})",
+                        R"({"prefixItems":[{},{"not":{}}]})", R"({"anyOf":[{},{"not":{}}]})", R"({"oneOf":[{"not":{}}]})", R"({"allOf":[{"not":{}}]})", R"({"additionalProperties":{"not":{}}})",
+                        R"({"patternProperties":{"^a":{"not":{}}}})", R"({"propertyNames":{"not":{}}})", R"({"$ref":"#/$defs/x","$defs":{"x":{"not":{}}}})",
+                        R"({"$ref":"#/$defs/a~1b","$defs":{"a/b":{"not":{}}}})", R"({"items":{"$ref":"#/anyThing/1"},"anyThing":[0,{"not":{}}]})", R"({"enum":[1],"not":{}})"})
+    ++total, found += !rule(s).empty();
+  expect(found == total, "schema rules that cannot be enforced are found (" + std::to_string(found) + " / " + std::to_string(total) + ")");
+  std::string wrong;
+  for (const char *s : {"true", "{}", R"({"if":{}})", R"({"then":{}})", R"({"allOf":[{"type":"string"}]})", R"({"properties":{"not":{"type":"string"},"if":{},"then":{}}})", R"({"const":{"not":1}})",
+                        R"({"enum":[{"not":1,"allOf":[1,2]}]})", R"({"type":"string","default":{"not":1}})", R"({"$defs":{"unused":{"not":{}}},"type":"string"})",
+                        R"({"$ref":"#"})", R"({"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"})", R"({"$ref":"#/nowhere/5"})", R"({"$ref":"http://x/y"})",
+                        R"({"type":"string","pattern":"^a$"})"})
+    if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
+  expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
+  wrong.clear();
+  for (const auto &[text, want] : {std::pair<const char *, bool>{R"({"type":"integer","minimum":1})", true}, {R"({"type":"number","exclusiveMaximum":1.5})", true},
+                                   {R"({"type":["integer","null"],"maximum":3})", true}, {R"({"type":"array","items":{"type":"object","properties":{"n":{"type":"integer","maximum":9}}}})", true},
+                                   {R"({"anyOf":[{"type":"string"},{"type":"integer","minimum":0}]})", true}, {R"({"$ref":"#/$defs/p","$defs":{"p":{"type":"number","minimum":0}}})", true},
+                                   {R"({"type":"integer"})", false}, {R"({"type":"string","minimum":1})", false}, {R"({"type":"object","properties":{"minimum":{"type":"integer"}}})", false},
+                                   {R"({"$defs":{"p":{"type":"number","minimum":0}},"type":"number"})", false}, {R"({"type":"integer","enum":[1,2],"minimum":1})", false}}) {
+    json::Value s;
+    if (!json::parse(text, s) || text::has_number_limits(s) != want) wrong += std::string(" ") + text;
+  }
+  expect(wrong.empty(), "schemas that limit a number are found" + wrong);
+}
+
 // xgrammar (regex, EBNF / Lark grammars, structural tags, the JSON schemas the native grammar refuses): the same walks.
 // Skipped (one line) in a build without it.
 void xgrammar_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, const std::string &label, bool timing) {
@@ -4441,6 +4525,158 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     expect(ss && s_good == 5 && s_bad == 5, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
                                                 std::to_string(s_bad) + "/5 broken markups refused (a JSON-style call and other spacing too)" + (ss ? swhy : " [" + terr + "]"));
   }
+  {  // Muse's tool grammar follows the reply's messages: a header names self, commentary, user or an offered tool
+    json::Value tl;
+    json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"kind":{"type":"string","enum":["a","b"]}},"required":["path","content"],"additionalProperties":false}}},
+                    {"type":"function","function":{"name":"now"}}])", tl);
+    auto P = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
+    auto C = [](const std::string &n, const std::string &b) {
+      return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n" + b + "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string next = "<|eom|><|start|>assistant", self = " to=self<|message|>Plan <atem:invoke name=\"x\"> to=foo." + next,
+                      two = P("path", "a") + P("content", "x < y </b>\n"),
+                      quote = "See\n<atem:function_calls>\n<atem:invoke name=\"demo\">\n" + P("m", "1") + "</atem:invoke>\n</atem:function_calls>\ndone";
+    // the markers are special tokens; this vocabulary has others in their places
+    const int32_t message = tok.token_id("<|im_start|>");
+    const auto mapped = [](std::string x) {
+      for (const auto &[from, to] : {std::pair<std::string, std::string>{"<|message|>", "<|im_start|>"}, {"<|eom|>", "<|vision_start|>"}, {"<|start|>", "<|vision_end|>"}, {"[^ems<]", "[^iv<]"}})  // the last: their first letters
+        for (size_t at; (at = x.find(from)) != std::string::npos;) x.replace(at, from.size(), to);
+      return x;
+    };
+    std::string e;
+    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message, tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>")}, e);
+    if (!mv) return expect(false, label + ": Muse's markers in the vocabulary [" + e + "]");
+    struct Case { std::string text; bool syntax, strict; };
+    const Case cases[] = {{" to=user<|message|>Hi, to=bash <b>", true, true},
+                          {self + " to=user<|message|>Hi", true, true},
+                          {self + C("write", two), true, true},
+                          {C("now", "") + next + C("write", two), true, true},
+                          {C("write", P("mode", "420") + P("path", "a") + P("kind", "b") + P("content", "c")), true, true},
+                          {C("write", P("path", "a") + P("content", quote) + P("mode", "1")) + next + " to=user<|message|>ok", true, true},
+                          {self + C("bash", ""), false, false},
+                          {C("write.write", two), false, false},
+                          {" to=now<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n", false, false},
+                          {" to=write<|message|>{\"path\": 1}", false, false},
+                          {C("write", P("path", "a") + "oops"), false, false},
+                          {C("write", P("path", "a")), true, false},
+                          {C("write", two + P("mode", "abc")), true, false},
+                          {C("write", two + P("kind", "z")), true, false},
+                          {C("write", two + P("file", "z")), true, false}};
+    int right = 0;
+    std::string why;
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict))), -1, e);
+      for (const Case &c : cases) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++right;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+    {  // a marker is its token, not the same characters in ordinary ones
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, false))), -1, e);
+      std::vector<int32_t> ids = tok.encode(" to=user");
+      const size_t n = ids.size();
+      for (const int32_t t : tok.encode_data(mapped("<|message|>Hi"))) ids.push_back(t);
+      const auto w = spec ? text::walk_xgrammar(*spec, ids) : text::XgrammarWalk{};
+      expect(spec && w.first_rejected == static_cast<int>(n), label + ": Muse, a marker spelled out in ordinary tokens is refused (at " + std::to_string(w.first_rejected) + " of " + std::to_string(n) + ")");
+    }
+    {  // the rules of a string: null among the choices, a length, a pattern tied to both ends (others are not enforced)
+      struct Rule { const char *schema; std::vector<const char *> good, bad; };
+      const Rule rules[] = {{R"({"type":["string","null"],"enum":["red",null]})", {"red", "null"}, {"blue", "", "redd"}},
+                            {R"({"type":"string","maxLength":4})", {"", "a", "a<b>", "\u00e4\u00f6\u00fc\u4e16", "</b>"}, {"abcde", "\u00e4\u00f6\u00fc\u4e16x"}},
+                            {R"({"type":"string","minLength":2,"maxLength":2})", {"DE", "\U0001F600\U0001F600"}, {"D", "DEU", ""}},
+                            {R"({"type":"string","maxLength":5})", {"abcde", "abcdef"}, {}},
+                            {R"({"type":"string","pattern":"^.{1,200}$"})", {"", "x"}, {}},
+                            {R"({"type":"string","maxLength":100000})", {"abc", "see <atem:invoke name=\"x\"> there"}, {}},
+                            {R"({"type":"string","pattern":"^[A-Z]{2}-\\d+$"})", {"AB-1", "XY-2024"}, {"ab-1", "AB-", "AB-1x", "xAB-1"}},
+                            {R"({"type":"string","pattern":"^(?:a|b)\\$$"})", {"a$", "b$"}, {"a", "c$"}},
+                            {R"({"type":"string","pattern":"[0-9]"})", {"room 5", "none"}, {}},
+                            {R"({"type":"string","pattern":"^a|b$"})", {"ax", "xb"}, {}},
+                            {R"({"type":"string","pattern":"^(?=.*x)[a-z]+$"})", {"axb", "ab"}, {}},
+                            {R"({"type":"string","pattern":"^\\bab\\b$"})", {"ab", "cd"}, {}},
+                            {R"({"type":"string","pattern":"^ab\\$"})", {"xab$", "ab$"}, {}}};
+      int good = 0, all = 0;
+      why.clear();
+      for (const Rule &r : rules) {
+        json::Value one;
+        json::parse(std::string(R"([{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"s":)") + r.schema + R"(},"required":["s"]}}}])", one);
+        const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(one, false, true))), -1, e);
+        for (const bool fits : {true, false})
+          for (const char *v : fits ? r.good : r.bad) {
+            const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(C("t", P("s", v))))) : text::XgrammarWalk{};
+            ++all;
+            if (spec && (w.first_rejected < 0 && w.complete) == fits) ++good;
+            else why += std::string(" [") + r.schema + " " + v + "]";
+          }
+      }
+      expect(good == all, label + ": Muse, the rules of a string: " + std::to_string(good) + "/" + std::to_string(all) + " values judged right" + why + " [" + e + "]");
+    }
+    // parallel_tool_calls false: the same messages, and the reply ends with its first call
+    const Case single[] = {{" to=user<|message|>Hi", true, true},
+                           {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},
+                           {C("write", two), true, true},
+                           {C("now", ""), true, true},
+                           {C("now", "") + next + C("write", two), false, false},
+                           {self + C("now", "") + next + C("now", ""), false, false},
+                           {C("now", "") + next + " to=user<|message|>ok", false, false},
+                           {self + C("bash", ""), false, false},
+                           {self + C("write", P("path", "a")), true, false}};
+    int one = 0;
+    why.clear();
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict))), -1, e);
+      for (const Case &c : single) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++one;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
+    // a format beside the tools: reasoning, then the answer in the format, or calls and no answer
+    const std::string answer = " to=user<|message|>";
+    struct Either { std::string text; bool many, one; };  // answers: right only where one is allowed
+    const Either either[] = {{answer + "{\"a\":1}", true, true},
+                             {self + answer + "{\"a\":1}", true, true},
+                             {self + C("write", two), true, true},
+                             {C("now", ""), true, true},
+                             {C("now", "") + next + C("write", two), true, false},
+                             {C("now", "") + next + self + C("write", two), true, false},
+                             {C("now", "") + next + self, false, false},
+                             {answer + "Hi", false, false},
+                             {answer, false, false},
+                             {self + answer + "{\"b\":1}", false, false},
+                             {C("now", "") + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look." + next + C("now", ""), true, true},
+                             {self + " to=commentary<|message|>I look." + next + self + C("write", two), true, true},
+                             {" to=commentary<|message|>I look." + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look.", false, false},
+                             {self, false, false}};
+    int kept = 0;
+    why.clear();
+    const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
+    for (const auto [many, may_answer] : {std::pair{true, true}, {false, true}, {true, false}, {false, false}}) {  // no answer: tool_choice required
+      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false, may_answer))), -1, e);
+      if (!inner || !reply) break;
+      const auto spec = text::answer_or_calls_constraint(inner, reply, message, eos);
+      for (const Either &c : either) {
+        auto w = spec->start();
+        bool good = true;
+        for (const int32_t t : tok.encode(mapped(c.text))) {
+          auto twin = w->clone();
+          good = good && twin && core::mask_allows(w->allowed(), t) && twin->try_accept(t);
+          if (!good) break;
+          w->accept(t);
+          const uint64_t *m1 = w->allowed(), *m2 = twin->allowed();
+          for (size_t k = 0; good && k < static_cast<size_t>((vocab + 63) / 64); ++k) good = !m1 == !m2 && (!m1 || m1[k] == m2[k]);
+        }
+        good = good && !w->failed() && core::mask_allows(w->allowed(), eos);
+        if (good == ((many ? c.many : c.one) && (may_answer || c.text.find(answer) == std::string::npos))) ++kept;
+        else why += std::string(many ? " [many " : " [one ") + (may_answer ? "" : "required ") + c.text.substr(0, 70) + "]";
+      }
+    }
+    expect(kept == 4 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools, or a call required: " + std::to_string(kept) + "/" + std::to_string(4 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
+  }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";
     std::string e1, e2;
@@ -4462,6 +4698,32 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const bool r2 = !text::compile_xgrammar_constraint(*xv, K::grammar, "root ::= (", -1, e2);
     const bool r3 = !text::compile_xgrammar_constraint(*xv, K::structural_tag, "not json", -1, e3);
     expect(r1 && r2 && r3 && !e1.empty() && !e2.empty() && !e3.empty(), label + ": invalid regex / grammar / structural tag -> an error message (" + e1 + " | " + e2 + " | " + e3 + ")");
+  }
+  {  // the limits of a number: every document judged as the schema says (has_number_limits sends these to xgrammar)
+    int judged = 0, bad = 0;
+    std::string why, e;
+    const auto check = [&](const std::string &schema, const std::string &doc, bool valid) {
+      static std::map<std::string, std::shared_ptr<const core::ConstraintSpec>> kept;
+      auto &spec = kept[label + schema];
+      if (!spec) spec = text::compile_xgrammar_constraint(*xv, K::json_schema, schema, -1, e);
+      const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(doc)) : text::XgrammarWalk{};
+      ++judged;
+      if ((spec && w.first_rejected < 0 && w.complete) != valid && ++bad <= 6) why += " [" + schema + " " + doc + "]";
+    };
+    for (const auto &[lo, hi] : {std::pair<int, int>{0, 100}, {1, 10}, {-7, 23}, {-120, -8}, {95, 1005}, {5, 5}})
+      for (int v = lo - 130; v <= hi + 130; ++v) {
+        const std::string L = std::to_string(lo), H = std::to_string(hi), d = std::to_string(v);
+        check("{\"type\":\"integer\",\"minimum\":" + L + ",\"maximum\":" + H + "}", d, v >= lo && v <= hi);
+        check("{\"type\":\"integer\",\"minimum\":" + L + "}", d, v >= lo);
+        check("{\"type\":\"integer\",\"exclusiveMaximum\":" + H + "}", d, v < hi);
+      }
+    for (int v = -300; v <= 300; ++v) {  // hundredths
+      char d[16];
+      std::snprintf(d, sizeof d, "%.2f", v / 100.0);
+      if (v != 0) check(R"({"type":"number","minimum":-0.5,"maximum":1.25})", d, v >= -50 && v <= 125);
+      if (v != 0) check(R"({"type":"number","exclusiveMinimum":0,"maximum":1})", d, v > 0 && v <= 100);
+    }
+    expect(bad == 0, label + ": limits of numbers: " + std::to_string(judged - bad) + "/" + std::to_string(judged) + " documents judged right" + why + " [" + e + "]");
   }
   {  // free until </think>, then constrained
     const int32_t think_end = tok.token_id("</think>");
@@ -6783,6 +7045,26 @@ void test_server(const std::string &tokdir) {
   }
   {
     int st = 0;
+    for (const char *s : {R"({"type":"object","properties":{"a":{"type":"integer"}},"if":{"required":["a"]},"then":{"required":["b"]}})", R"({"not":{"type":"string"}})",
+                          R"({"allOf":[{"type":"object"},{"type":"object","required":["b"]}]})"}) {  // rules xgrammar would drop
+      const std::string body = json::dump(post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st));
+      expect(st == 400 && body.find("cannot be enforced") != std::string::npos, std::string("server: a schema rule that cannot be enforced answers 400 (") + std::to_string(st) + ") " + s);
+    }
+    for (const auto &[s, with] : {std::pair<const char *, int>{R"({"type":"integer","minimum":1,"maximum":10})", 200}, {R"({"type":"integer","minimum":10,"maximum":1})", 400}}) {
+      post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st);
+      expect(st == (text::xgrammar_available() ? with : 200), std::string("server: a schema that limits a number answers ") + std::to_string(st) + " " + s);
+    }
+    if (text::xgrammar_available()) {  // a grammar check process that cannot start: the limits are dropped (said once), not a 503 each time
+      core::StubEngine stub_nc(sc);
+      Running nc;
+      start_server(nc, stub_nc, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+                   [](xenithium::server::Config &cfg) { cfg.grammar_check = {"/nonexistent/xenithium-grammar-check"}; });
+      for (int i = 0; i < 2; ++i) {
+        post(nc.base + "/v1/completions", R"({"prompt":"x","max_tokens":4,"guided_json":{"type":"integer","minimum":1,"maximum":10}})", &st);
+        expect(st == 200, "server: number limits with a grammar checker that cannot start: served without them, try " + std::to_string(i + 1) + " (" +
+                              std::to_string(st) + ")");
+      }
+    }
     // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
     // is built in, 400 with the reason otherwise
     const bool xg = text::xgrammar_available();
@@ -6926,6 +7208,14 @@ void test_server(const std::string &tokdir) {
     const std::string *args = fn ? fn->get_string("arguments") : nullptr;
     expect(st == 200 && fn && *fn->get_string("name") == "get_date" && args && !args->empty() && args->front() == '{',
            "server + batch engine: a named tool_choice -> that function, its arguments the guided JSON text, starting at \"{\" (" + (args ? *args : std::string("?")) + ")");
+    // a rule that cannot be enforced in a tool's parameters does not refuse the forced call (the same schema as a format: 400)
+    for (const char *choice : {"\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"get_any\"}}"}) {
+      post(r3.base + "/v1/chat/completions",
+           std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_any\",\"parameters\":"
+                       "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"not\":{\"required\":[\"b\"]}}}}],\"tool_choice\":") + choice + "}",
+           &st);
+      expect(st == (text::xgrammar_available() ? 200 : 400), std::string("server: a forced call of a tool with such a schema rule answers ") + std::to_string(st) + " (" + choice + ")");
+    }
     r3.srv->stop();
     r3.th.join();
     be.stop();
@@ -9554,6 +9844,7 @@ int main() {
   test_sampler_fast();
   test_batch_engine();
   test_cands();
+  test_unenforced_schema_rule();
   test_masked_cands();
   test_masked_trees();
   test_constraint_failure();
@@ -9568,6 +9859,7 @@ int main() {
   test_waiting_constraint_not_copied();
   test_grammar_draft_pick();
   test_constraint_note();
+  test_framed_constraint();
   test_cand_fallback();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();

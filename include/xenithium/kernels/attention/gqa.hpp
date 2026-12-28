@@ -478,6 +478,20 @@ int gqa_attn_fa_tail();
 void gqa_decode_fa_set(bool on);
 [[nodiscard]] bool gqa_decode_fa();
 
+// Muse's wide attention bodies (process-wide, XEN_FA_MUSE_WIDE / XEN_DEC_MUSE_WIDE; set by the arch at load). They sum
+// in another order than the fa body and the segment kernels, so a step they take differs from those in the last bits.
+// prefill: a prompt call on the int8 KV with the int8-fast numerics, 16 rows per work-item and the softmax as whole
+// matrices (gqa_fa.cpp attn_fa_muse_wide). decode: a step of 2..16 rows of one sequence shares one read of the
+// context (gqa_attn_muse_decode).
+void gqa_muse_wide_set(bool prefill, bool decode);
+[[nodiscard]] bool gqa_muse_wide_prefill();
+[[nodiscard]] bool gqa_muse_wide_decode();
+
+// Muse's decode attention + merge for one segment of 1..16 rows (int8 KV, int8 q.k, P hi): every row shares one read of the
+// context, split over the Xe cores (gqa_fa.cpp attn_fa_muse_wide). part: gqa_part_floats. tree: the record may be a draft tree.
+sycl::event gqa_attn_muse_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
+                                 const gqa_bf16 *qb, float *part, gqa_bf16 *attn, bool tree, sycl::event *merge);
+
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,
 // int8 q.k + P hi only on the int8 KV, P hi only on the bf16 KV). A block whose count is 0 walks every page. The tail

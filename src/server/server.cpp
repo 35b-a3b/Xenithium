@@ -48,6 +48,7 @@
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/spec_cache.hpp"
+#include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/env.hpp"
@@ -718,6 +719,9 @@ struct Server::Impl final : core::EventSink {
   // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
   // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
   bool muse_answer_fallback = false;
+  std::shared_ptr<const text::MessageFrame> frame;  // the chat format's message headers (a thinking chat's constraint follows them)
+  std::vector<int32_t> frame_prompt;                // the generation prompt they follow
+  int32_t frame_answer_marker = -1;                 // the token that ends the answer's header
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -786,6 +790,7 @@ struct Server::Impl final : core::EventSink {
         if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
       muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
     }
+    if (const auto h = chat_fmt ? chat_fmt->message_headers() : std::nullopt) set_message_frame(*h);
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
@@ -800,11 +805,30 @@ struct Server::Impl final : core::EventSink {
     if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
   }
 
+  // The chat format's message headers as tokens. Only when its end and answer markers are special tokens of this
+  // tokenizer: as text they would also match a body's prose.
+  void set_message_frame(const text::ChatFormat::MessageHeaders& h) {
+    const auto special = [&](const std::string& t) {
+      const int32_t id = tok.token_id(t);
+      return id >= 0 && tok.is_special(id) ? id : -1;
+    };
+    const auto ids = [&](const std::string& text) { return text::encode_segment(tok, {.text = text, .special = true}); };
+    const int32_t end = special(h.end), marker = special(h.answer_marker);
+    if (end < 0 || marker < 0) return;
+    auto f = std::make_shared<const text::MessageFrame>(text::MessageFrame{.think = ids(h.think), .answer = ids(h.answer), .end = end, .next = ids(h.next),
+                                                                           .vocab = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size()});
+    if (!f->valid()) return;
+    frame = std::move(f);
+    frame_prompt = ids(h.prompt_tail);
+    frame_answer_marker = marker;
+  }
+
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   SpecCache specs;  // the compiled constraints by kind, start and source
   std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
+  std::unique_ptr<GrammarChecker> limits_checker;  // for SpecCache::Lane::limits: a check waits for the one before it
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -819,7 +843,7 @@ struct Server::Impl final : core::EventSink {
   // the native ones by its source text. lane: single for a source a client wrote.
   SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
                                   text::StartWith start_with = {}) {
-    if (lane == SpecCache::Lane::single && source.size() > kMaxGrammarBytes)
+    if (lane != SpecCache::Lane::open && source.size() > kMaxGrammarBytes)
       return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
     std::shared_ptr<const text::XgrammarVocab> xv;
     {
@@ -829,15 +853,16 @@ struct Server::Impl final : core::EventSink {
         xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
         if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
         if (xvocab && !cfg.grammar_check.empty())
-          checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
+          for (auto* c : {&checker, &limits_checker})  // the process starts with its first check
+            *c = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
       }
       if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
       xv = xvocab;
     }
     return specs.get(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
                      lane, [&](std::string& e) -> SpecCache::Spec {
-                       if (lane == SpecCache::Lane::single && checker) {
-                         const GrammarChecker::Verdict v = checker->check(text::xgrammar_kind_name(kind), source);
+                       if (lane != SpecCache::Lane::open && checker) {
+                         const GrammarChecker::Verdict v = (lane == SpecCache::Lane::limits ? limits_checker : checker)->check(text::xgrammar_kind_name(kind), source);
                          if (v.outcome == GrammarChecker::Outcome::unavailable) throw SpecCache::Retry(v.err);
                          if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
                        }
@@ -2502,6 +2527,8 @@ struct Server::Impl final : core::EventSink {
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
     XgRequest xg;
+    std::string calls_only;       // tool_choice required in the chat format's own calls (the JSON when that has no grammar in time)
+    std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
@@ -2813,10 +2840,14 @@ struct Server::Impl final : core::EventSink {
           s.set("items", items);
           if (!defs.obj.empty()) s.set("$defs", defs);
           constraint_schema = s;
+          // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
+          // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
+          if (frame && !thinking && text::xgrammar_available())
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, true, false); tag.is_object()) calls_only = json::dump(tag);
         }
         constrained = true;
         raw_choice = false;
-      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is well-formed
         // (syntax), or also one of the offered tools with its parameters' names and types (strict)
         // (ChatFormat::tool_call_grammar); text and reasoning stay free
@@ -2827,16 +2858,20 @@ struct Server::Impl final : core::EventSink {
             level = tg->str == "off" ? 0 : tg->str == "syntax" ? 1 : 2;
           else return send_error({400, "tool_grammar is \"off\", \"syntax\", \"strict\", true (strict) or false (off)", "BadRequestError", "tool_grammar"});
         }
-        if (level > 0)
+        if (constrained || xg.on) {  // a client's own structural tag says itself where calls go
+          if (frame && !(xg.on && xg.kind == text::XgrammarKind::structural_tag))
+            if (const Value tag = chat_fmt->calls_or_answer_grammar(*tools, parallel_calls, level == 2, true); tag.is_object()) calls_or_answer = json::dump(tag);
+        } else if (level > 0) {
           if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);
             xg.param = "tools";
             xg.server_chosen = true;
-            xg.client_text = level == 2;  // the offered tools' schemas; syntax is one fixed text
+            xg.client_text = level == 2 || frame;  // the offered tools' schemas (Muse: their names); else one fixed text
             constrained = true;
           }
+        }
       }
     } else {
       const Value* pv = r.get("prompt");
@@ -2896,13 +2931,22 @@ struct Server::Impl final : core::EventSink {
           }
     }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      const int32_t after = chat && thinking ? think_end : -1;
+      const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
+      const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
+      const int32_t after = chat && thinking && !headers ? think_end : -1;
       auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
         ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
         if (c.busy) e.retry_after_s = 1;
         return send_error(e);
       };
-      if (xg.on) {
+      SpecCache::Result own;
+      if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
+      if (own.spec) {
+        sp.constraint = own.spec;
+        forced = 0;  // read as any reply's calls
+      } else if (headers && !framed) {
+        // a reply that goes on inside a message has no header to follow: unconstrained
+      } else if (xg.on) {
         // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
         // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
         text::StartWith with;
@@ -2920,16 +2964,47 @@ struct Server::Impl final : core::EventSink {
         }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+        // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
+        const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
         SpecCache::Result c = constraint_for(s, raw_choice, after);
+        const SpecCache::Result without = c;
+        if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
         // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
-        if (!c.spec && !raw_choice && text::xgrammar_available()) {
-          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
+        // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
+        // tool call goes on without the rule: the call is what the client asked for.
+        const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
+        if (!dropped.empty()) {
+          c.err = "the schema rule " + dropped + " cannot be enforced";
+        } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
+          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
           if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
           c = std::move(x);
+          // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
+          // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
+          if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
+            static std::once_flag told;
+            std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
+            c = without;
+          }
         }
         sp.constraint = c.spec;
         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
+      // no </think> to wait for: the format is the answer message's, after the reasoning message
+      bool either = false;
+      // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
+      const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
+      if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
+        const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
+        // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
+        if (c.busy) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
+        }
+        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
+      }
+      if (framed && thinking && !headers && !either)
+        sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;

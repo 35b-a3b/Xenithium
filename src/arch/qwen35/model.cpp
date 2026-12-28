@@ -216,22 +216,7 @@ std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const m
     throw std::invalid_argument("qwen35 model: dense_plan_of needs the MLP's columns per card (ModelOptions::mlp_columns: mlp_columns_of for the load's cards)");
   auto plan = arch.dense_plan(ck, model::DeployParams{});
   stamp_mlp_columns(plan, opt.mlp_columns);
-  if (!opt.head_w4) return plan;
-  std::vector<model::DenseSpec> extra;
-  for (auto &sp : plan)
-    if (sp.key == "lm_head.weight" || sp.name == "lm_head.weight") {  // the int4 lm_head (stored under the bf16 head's name)
-      if (opt.head_rescore > 0) {  // the int8 rows too, under their own key (the two-stage head's rescore)
-        model::DenseSpec i8 = sp;
-        i8.key = kHeadI8Key;
-        i8.store = model::DenseSpec::Store::i8;
-        extra.push_back(i8);
-      }
-      sp.name = "lm_head.qweight";
-      sp.key = "lm_head.weight";
-      sp.store = model::DenseSpec::Store::w4;
-      sp.w4_layout = model::DenseSpec::W4Layout::gptq;
-    }
-  plan.insert(plan.end(), extra.begin(), extra.end());
+  if (opt.head_w4) set_int4_lm_head(plan, ck, opt.head_rescore > 0);
   return plan;
 }
 
@@ -642,12 +627,19 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   dense_ = std::make_unique<load::DenseStore>(fab);
   if (opt.head_rescore < 0 || opt.head_rescore > k::kHeadTilesMax) throw std::invalid_argument("qwen35 model: head_rescore 0..32 tiles");
   if (opt.head_rescore > 0 && !opt.head_w4) throw std::invalid_argument("qwen35 model: head_rescore needs head_w4 (the int4 rows score)");
-  const bool draft_w4 = draft_rows_w4(opt);
-  if ((opt.head_w4 || draft_w4) && !ck.find("lm_head.qweight"))
-    throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (xenithium-bake head4-calib)");
+  if (!ck.find("lm_head.qweight")) {  // the two-stage head makes its int4 rows at load; the plain int4 head and int4 draft rows read the checkpoint's
+    if (opt.head_w4 && opt.head_rescore == 0)
+      throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (--lm-head int4-rescore makes one at load, or xenithium-bake head4-calib)");
+    if (opt.draft_head == 1 || (draft_rows_w4(opt) && opt.mtp_vocab > 0))
+      throw std::runtime_error("qwen35 model: int4 draft rows but " + dir + " has no lm_head.qweight (--draft-head int8, or xenithium-bake head4-calib)");
+  }
   const std::vector<model::DenseSpec> dense_plan = dense_plan_of(ck, *arch, opt_);
   check_mlp_slices(ck, dense_plan, cfg_, opt_.mlp_columns);  // gate, up and down of a card name the same columns
   dense_->load(ck, dense_plan, opt.threads);
+  if (dense_->has_w4_offsets() && !opt_.prefill_w4_a8)
+    throw std::invalid_argument("qwen35 model: " + dir + " holds int4 fractional offsets (.qoffset): its prompt GEMMs run W4A8 only (--prefill-w4 a8)");
+  for (const auto &m : dense_->w4_offset_matrices())  // their W4A8 calls' tables, before any VRAM fit
+    k::onednn_pf_offsets_prepare(fab.compute(static_cast<size_t>(m.card)), m.w4.w, m.w4.scales, m.w4.n, m.w4.k);
   // weights + scratch, before any VRAM fit
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt_.mlp_columns, opt.prefill_chunk);
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
@@ -2915,8 +2907,11 @@ void Model::apply_a8_keep(const std::string &spec) {
       }
   }
   k::w4a16_pf_a8_keep_clear();
-  for (const uint8_t *w : keep)
-    if (w) k::w4a16_pf_a8_keep(w);
+  for (const uint8_t *w : keep) {
+    if (!w) continue;
+    if (k::w4_offsets(w)) throw std::invalid_argument("qwen35 model: prefill_a8_keep: " + spec + " names a matrix with int4 fractional offsets, whose prompt GEMMs run W4A8 only");
+    k::w4a16_pf_a8_keep(w);
+  }
   opt_.prefill_a8_keep = spec;
 }
 

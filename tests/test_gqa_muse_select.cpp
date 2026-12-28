@@ -317,6 +317,9 @@ int main() {
     }
     xenithium::Device dev = xenithium::Device::open(loader, 0);
     Ctx cx{dev, dev.compute(), {}};
+    // page selection keeps the fa body (the arch refuses XEN_FA_MUSE_WIDE with it), so a block that keeps every page is
+    // checked against the fa body
+    xenithium::kernels::gqa_muse_wide_set(false, xenithium::kernels::gqa_muse_wide_decode());
     gate(cx, 2, 512, 64 * 200, {.pages = 64});
     gate(cx, 2, 509, 64 * 200 + 36, {.pages = 40, .num = 1, .den = 3, .recent = 32});  // a short last block, an unaligned start
     gate(cx, 1, 256, 64 * 160, {.pages = 48, .num = 1, .den = 2, .recent = 24});  // one card: two kv heads

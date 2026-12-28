@@ -1,6 +1,9 @@
 // Xenithium · structured output through xgrammar (see the header).
 #include "xenithium/text/xgrammar_constraint.hpp"
 
+#include <string>
+#include <vector>
+#include <unordered_set>
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
@@ -15,6 +18,95 @@
 #endif
 
 namespace xenithium::text {
+
+namespace {
+
+// "#", "#/$defs/x", "#/a/0/b": what a local reference names (JSON pointer), or null.
+const json::Value *schema_ref(const json::Value &root, const std::string &ref) {
+  if (ref.empty() || ref[0] != '#') return nullptr;
+  const json::Value *v = &root;
+  for (size_t at = 1; at < ref.size();) {
+    if (ref[at] != '/') return nullptr;
+    const size_t end = std::min(ref.find('/', at + 1), ref.size());
+    std::string key;
+    for (size_t i = at + 1; i < end; ++i) {
+      if (ref[i] == '~' && i + 1 < end && (ref[i + 1] == '0' || ref[i + 1] == '1')) key += ref[++i] == '0' ? '~' : '/';
+      else key += ref[i];
+    }
+    if (v->is_array()) {
+      if (key.empty() || key.size() > 9 || key.find_first_not_of("0123456789") != std::string::npos) return nullptr;
+      const size_t n = std::stoul(key);
+      v = n < v->arr.size() ? &v->arr[n] : nullptr;
+    } else {
+      v = v->is_object() ? v->get(key) : nullptr;
+    }
+    if (!v) return nullptr;
+    at = end;
+  }
+  return v;
+}
+
+// Every schema the document can reach, until `stop` returns true for one (then true). `stop` also sees which of them are
+// read for their type and the rules beside it (typed): not a reference, a constant or a combination.
+template <class Stop>
+bool any_schema(const json::Value &schema, const Stop &stop) {
+  std::vector<const json::Value *> todo{&schema};
+  std::unordered_set<const json::Value *> seen;  // a recursive schema refers to itself
+  const auto each = [&](const json::Value *list) {
+    for (size_t i = list->arr.size(); i-- > 0;) todo.push_back(&list->arr[i]);
+  };
+  while (!todo.empty()) {
+    const json::Value &s = *todo.back();
+    todo.pop_back();
+    if (!s.is_object() || !seen.insert(&s).second) continue;
+    const bool typed = !s.get_string("$ref") && !s.get("const") && !s.get("enum") && !s.get_array("anyOf") && !s.get_array("oneOf") && !s.get_array("allOf");
+    if (stop(s, typed)) return true;
+    // the order in which both grammars read a schema: what comes first decides, the rest beside it is not read
+    if (const std::string *ref = s.get_string("$ref")) {
+      if (const json::Value *v = schema_ref(schema, *ref)) todo.push_back(v);
+      continue;
+    }
+    if (s.get("const") || s.get("enum")) continue;
+    if (const json::Value *a = s.get_array("anyOf")) { each(a); continue; }
+    if (const json::Value *a = s.get_array("oneOf")) { each(a); continue; }
+    if (const json::Value *a = s.get_array("allOf")) {
+      each(a);
+      continue;
+    }
+    for (const char *k : {"properties", "patternProperties"})
+      if (const json::Value *m = s.get_object(k))
+        for (const auto &member : m->obj) todo.push_back(&member.second);
+    if (const json::Value *a = s.get_array("prefixItems")) each(a);
+    for (const char *k : {"items", "additionalProperties", "propertyNames", "unevaluatedProperties", "unevaluatedItems"})
+      if (const json::Value *v = s.get(k)) todo.push_back(v);
+  }
+  return false;
+}
+
+}  // namespace
+
+std::string unenforced_schema_rule(const json::Value &schema) {
+  std::string rule;
+  any_schema(schema, [&](const json::Value &s, bool) {
+    if (s.get("not")) rule = "'not'";
+    else if (s.get("if") && (s.get("then") || s.get("else"))) rule = "'if' with 'then' or 'else'";
+    else if (s.get_string("$ref") || s.get("const") || s.get("enum") || s.get_array("anyOf") || s.get_array("oneOf")) return false;
+    else if (const json::Value *a = s.get_array("allOf"); a && a->arr.size() > 1) rule = "'allOf' with more than one schema";
+    return !rule.empty();
+  });
+  return rule;
+}
+
+bool has_number_limits(const json::Value &schema) {
+  const auto number = [](const json::Value *t) { return t && t->is_string() && (t->str == "number" || t->str == "integer"); };
+  return any_schema(schema, [&](const json::Value &s, bool typed) {
+    const json::Value *t = s.get("type");
+    if (!typed || !(number(t) || (t && t->is_array() && std::any_of(t->arr.begin(), t->arr.end(), [&](const json::Value &x) { return number(&x); })))) return false;
+    for (const char *k : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"})
+      if (s.get(k)) return true;
+    return false;
+  });
+}
 
 const char *xgrammar_kind_name(XgrammarKind k) {
   switch (k) {

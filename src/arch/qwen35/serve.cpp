@@ -82,6 +82,14 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
       o.lm_head = "int8";  // an unreadable directory fails the load with its own message
     }
   }
+  // the two-stage head of a checkpoint without int4 rows makes them at load, but a draft vocabulary's rows are read from
+  // the checkpoint: int8 there
+  if (!flint && o.lm_head == "int4-rescore" && o.draft_head == "auto" && o.draft_vocab > 0) {
+    try {
+      if (!model::Checkpoint::open(o.model_dir).find("lm_head.qweight")) o.draft_head = "int8";
+    } catch (const std::exception &) {  // (as above)
+    }
+  }
   if (!llama && !flint) return o;
   const char *name = llama ? "llama" : "flint";
   if (llama && o.drafter != 0 && !o.drafter_model.empty())  // a launcher env shared with qwen35 may carry one: ignored, said once
@@ -232,6 +240,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // the prefill attention's last wave split over the context (the call's W mod C work-groups as merged units)
   kernels::gqa_attn_fa_set_tail(o.attn_tail);  // 0 / 1 / 2 (2 = short calls split too)
   kernels::gqa_decode_fa_set(o.attn_dec_fa != 0);
+  kernels::gqa_muse_wide_set(o.fa_muse_wide != 0, o.dec_muse_wide != 0);  // Muse's shape only (arch rules: not with page selection, four cards)
   // a prefill call of <= prefill_short rows (1-16) runs its int4 GEMMs on the decode kernels (W4A16, decode's k split)
   mo.prefill_short = o.prefill_short;
   // the prefill two-card sums (split and rows wires, the drafters' too) on bf16 partials

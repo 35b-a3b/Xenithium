@@ -36,6 +36,22 @@ with `bits=4`, `group_size=128`, `sym=true`, `format="gptq"`, `pack_dtype="int32
 The verified bake is published as
 [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128).
 
+## Meta's own int4 checkpoint
+
+`meta-models/Muse-Glimmer-1.5-30B-INT4` is trained for int4 (QAT): `w = (q + o) s` with a scale `s` and a fractional offset `o`
+per 256 columns. Convert it once (numpy, no GPU; 22.5 GB written, 45 s from NVMe, 9.5 GB of host memory):
+
+```bash
+tools/quant/convert_muse_qat.py /path/to/Muse-Glimmer-1.5-30B-INT4 /path/to/muse-glimmer-1.5-30b-int4-xen
+XEN_MODEL=/path/to/muse-glimmer-1.5-30b-int4-xen XEN_PREFILL_W4=a8 scripts/start-server.sh
+```
+
+The trunk's codes, scales and offsets are copied exactly; the offsets become `.qoffset` tensors (F16, `[k/256][n]`) beside the GPTQ
+ones. The embedding, the `lm_head` and the vision tower are dequantised to bf16. The converter stops on a source tensor of
+another dtype or one it does not read. The prompt GEMMs of such a checkpoint need `XEN_PREFILL_W4=a8` (oneDNN): the load
+refuses W4A16 prompts, and an `XEN_PREFILL_A8_KEEP` list naming one of its matrices. Each matrix's offset tables for those
+GEMMs (1/32 of its int4 bytes) are made at load, before the KV pool is sized. A checkpoint without `.qoffset` runs as before.
+
 ## Serving with the DFlash 2 drafter
 
 Muse has no MTP layer. Its block drafter is a separate `DFlash2DraftModel` checkpoint
@@ -67,6 +83,18 @@ text. `XEN_PF_RESUME_ALIGN=64` lets it continue at multiples of 64 tokens: it re
 prompt calls of 128 rows or more then take one GEMM route (oneDNN's rounding under `onednn` / `onednn-all`), so a
 continued prompt still gives the reply of one read from the start. The rounding of shorter calls changes against the
 preset, which is why it is off by default.
+
+`XEN_LM_HEAD=int4-rescore` shortens the decode steps with the same greedy picks: an int4 output layer scores the
+vocabulary and the int8 one rescores the best candidates. The GPTQ checkpoint has no int4 output layer, so the server
+makes one from the bf16 rows at load. One stream with the drafter, 3K to 32K of context, Arc Pro B70:
+
+| Cards | Step, int8 | Step, int4-rescore | Writing speed |
+|---|---:|---:|---:|
+| 1 | 36.9 to 38.0 ms | 34.1 to 35.0 ms | 6 to 7 % faster |
+| 2 | 23.4 to 24.3 ms | 22.2 to 22.9 ms | 0 to 4 % faster |
+
+Slightly fewer drafts are accepted, because the drafter picks from the int4 rows alone. On one card it takes about
+0.65 GiB more VRAM (the auto KV pool went from 987,000 to 885,000 tokens), and the load takes longer. It is off by default.
 
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
 `chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
@@ -211,6 +239,15 @@ In framed output only tool recipients trigger this translation, so examples in t
 answer stay literal. With tools offered and `tool_choice=auto`, the URL question that previously showed
 raw `<atem:function_calls>` markup in chat now returns a `WebFetch` call; after the tool result is
 sent back, Muse produces the normal written answer.
+
+A request with tools (`tool_choice=auto`) and a format of its own (`response_format`, `guided_*`) may still call tools: the
+reply is either calls or an answer in the format, never both (a build with xgrammar). The other chat formats hold the whole
+reply to the format, so such a request cannot call a tool there.
+
+`tool_choice: "required"` with thinking off: Muse writes its own calls instead of a JSON list of them (a build with
+xgrammar), and a commentary before them arrives as `content`. Names, types, required parameters, `enum` and number limits
+hold, and so do a `maxLength` up to 4 and a `pattern` from `^` to `$` (no lookaround, no count above 64). A longer
+`maxLength` and other patterns do not. With thinking on, and for a named tool, the call is JSON held to the schema.
 
 ## Benchmark
 
