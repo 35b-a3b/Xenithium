@@ -321,9 +321,10 @@ class VisionHook final : public server::MediaHook {
       model::VisionInput in;
       model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
       const util::ImageHostMs spent{.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count()};
-      auto lease = st_.add(std::move(in), err, spent);
+      arch::ImageAddError refused;
+      auto lease = st_.add(std::move(in), refused, spent);
       if (!lease) {
-        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+        status = image_refusal_status(refused.why), err = std::move(refused.message);
         return false;
       }
       Tokens tk;
@@ -348,9 +349,10 @@ class VisionHook final : public server::MediaHook {
     model::patchify_image(st_.config(), resized, in);
     spent.resize_ms = std::chrono::duration<double, std::milli>(patchify_t0 - resize_t0).count();
     spent.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count();
-    auto lease = st_.add(std::move(in), err, spent);
+    arch::ImageAddError refused;
+    auto lease = st_.add(std::move(in), refused, spent);
     if (!lease) {
-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+      status = image_refusal_status(refused.why), err = std::move(refused.message);
       return false;
     }
     out.base = lease->base, out.count = lease->tokens;
@@ -452,9 +454,10 @@ class MuseVisionHook final : public server::MediaHook {
     status = 400;
     arch::muse_glimmer::MuseVisionInput in;
     if (!muse_patchify(st_.config(), img, st_.max_pixels, in, err)) return false;
-    auto lease = st_.add(std::move(in), err);
+    arch::ImageAddError refused;
+    auto lease = st_.add(std::move(in), refused);
     if (!lease) {
-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+      status = image_refusal_status(refused.why), err = std::move(refused.message);
       return false;
     }
     out.base = lease->base;
@@ -504,9 +507,10 @@ class MuseVisionHook final : public server::MediaHook {
       in.width = rw;
       in.video = true;
       in.patches = arch::muse_glimmer::muse_pack_patches({rs.data() + t, static_cast<size_t>(T)}, P, T);
-      auto lease = st_.add(std::move(in), err);
+      arch::ImageAddError refused;
+      auto lease = st_.add(std::move(in), refused);
       if (!lease) {
-        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+        status = image_refusal_status(refused.why), err = std::move(refused.message);
         return false;
       }
       Tokens tk;

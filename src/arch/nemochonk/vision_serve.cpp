@@ -37,9 +37,10 @@ class PixtralHook final : public server::MediaHook {
     spent.resize_ms = std::chrono::duration<double, std::milli>(patchify_t0 - resize_t0).count();
     spent.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count();
     const int grid_h = in.gh / st_.config().merge, grid_w = in.gw / st_.config().merge;
-    auto lease = st_.add(std::move(in), err, spent);
+    arch::ImageAddError refused;
+    auto lease = st_.add(std::move(in), refused, spent);
     if (!lease) {
-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;  // too large for the tower or the rows: never fits
+      status = serve::image_refusal_status(refused.why), err = std::move(refused.message);
       return false;
     }
     out.base = lease->base;

@@ -441,6 +441,7 @@ void store_cases(const std::string &dir) {
   constexpr int32_t kVocab = 500;
   constexpr int64_t kRows = 8;  // two 4-token images
   std::string err;
+  xenithium::arch::ImageAddError refused;
   nv::VisionInput inA, inB;
   CHECK(nv::preprocess(vc, gradient_image(16, 16, 1), 1 << 24, inA, err), "image A preprocess: %s", err.c_str());
   CHECK(inA.tokens(vc.merge) == 4 && inA.gh == 4 && inA.gw == 4, "image A is 4 tokens");
@@ -472,17 +473,17 @@ void store_cases(const std::string &dir) {
         "store cards/vocab/image token");
 
   // The same content is a cache hit with the same ids; stats count both adds.
-  auto leaseA = store.add(nv::VisionInput(inA), err);
+  auto leaseA = store.add(nv::VisionInput(inA), refused);
   CHECK(leaseA && leaseA->base == kVocab && leaseA->tokens == 4, "store add A: base %lld tokens %d", static_cast<long long>(leaseA ? leaseA->base : -1),
         leaseA ? leaseA->tokens : -1);
-  auto leaseA2 = store.add(nv::VisionInput(inA), err, {.decode_ms = 2.5});
+  auto leaseA2 = store.add(nv::VisionInput(inA), refused, {.decode_ms = 2.5});
   CHECK(leaseA2 && leaseA2->base == leaseA->base && leaseA2->tokens == 4, "same content is a cache hit with the same base");
   {
     const auto s = store.stats();
     CHECK(s.images == 2 && s.hits == 1 && s.host.decode_ms == 2.5 && s.host.hash_ms > 0, "store stats images %llu hits %llu decode %.1f hash %.3f",
           static_cast<unsigned long long>(s.images), static_cast<unsigned long long>(s.hits), s.host.decode_ms, s.host.hash_ms);
   }
-  auto leaseB = store.add(nv::VisionInput(inB), err);
+  auto leaseB = store.add(nv::VisionInput(inB), refused);
   CHECK(leaseB && leaseB->base == kVocab + 4 && leaseB->tokens == 4, "store add B: base %lld", static_cast<long long>(leaseB ? leaseB->base : -1));
 
   // Invalid inputs refused with a 400-worthy message, and a full pool with held leases with 503-worthy.
@@ -490,13 +491,15 @@ void store_cases(const std::string &dir) {
     nv::VisionInput bad;
     bad.gh = 3, bad.gw = 2;  // not divisible by merge
     bad.patches.resize(6 * vc.patch_dim());
-    auto r = store.add(std::move(bad), err);
-    CHECK(!r && err.find("invalid image grid") != std::string::npos, "store refuses a grid not divisible by merge");
+    auto r = store.add(std::move(bad), refused);
+    CHECK(!r && refused.why == xenithium::arch::ImageRefusal::never_fits && refused.message.find("invalid image grid") != std::string::npos,
+          "store refuses a grid not divisible by merge, for good");
     nv::VisionInput too_big;
     too_big.gh = 12, too_big.gw = 8;
     too_big.patches.resize(static_cast<size_t>(too_big.gh) * too_big.gw * vc.patch_dim());
-    auto r2 = store.add(std::move(too_big), err);
-    CHECK(!r2 && err.rfind("the image needs", 0) == 0, "store refuses an image past the tower's patches: %s", err.c_str());
+    auto r2 = store.add(std::move(too_big), refused);
+    CHECK(!r2 && refused.why == xenithium::arch::ImageRefusal::never_fits && refused.message.rfind("the image needs", 0) == 0,
+          "store refuses an image past the tower's patches, for good: %s", refused.message.c_str());
   }
   // Prompt with A and B interleaved with text and real marker ids, split across chunked prefill calls.
   auto a_ids = nv::image_tokens(leaseA->base, 2, 2, vc.image_break, vc.image_end);
@@ -581,16 +584,17 @@ void store_cases(const std::string &dir) {
 
   // Full pool with held leases -> retryable refusal; releasing A lets C evict it, B stays.
   const int64_t baseA = leaseA->base;
-  auto leaseC0 = store.add(nv::VisionInput(inA), err);  // duplicate A (same entry, refs +1)
+  auto leaseC0 = store.add(nv::VisionInput(inA), refused);  // duplicate A (same entry, refs +1)
   CHECK(leaseC0 && leaseC0->base == leaseA->base, "duplicate A before eviction");
   nv::VisionInput inC;
   CHECK(nv::preprocess(vc, gradient_image(16, 16, 3), 1 << 24, inC, err), "image C preprocess: %s", err.c_str());
   leaseA2.reset();
-  auto held = store.add(nv::VisionInput(inC), err);
-  CHECK(!held && err.find("all held") != std::string::npos, "full pool with both images held refuses C for retry: %s", err.c_str());
+  auto held = store.add(nv::VisionInput(inC), refused);
+  CHECK(!held && refused.why == xenithium::arch::ImageRefusal::not_now && refused.message.find("all held") != std::string::npos,
+        "full pool with both images held refuses C for retry: %s", refused.message.c_str());
   leaseA.reset();
   leaseC0.reset();  // A has no holders now
-  auto leaseC = store.add(nv::VisionInput(inC), err);
+  auto leaseC = store.add(nv::VisionInput(inC), refused);
   CHECK(leaseC && leaseC->tokens == 4 && store.stats().evicted >= 1, "releasing A lets C evict it (evicted %llu)",
         static_cast<unsigned long long>(store.stats().evicted));
   if (leaseC && leaseB) {
@@ -601,7 +605,7 @@ void store_cases(const std::string &dir) {
   }
   // A is gone from the cache: adding it again needs an encode and evicts B once B is released.
   leaseB.reset();
-  auto leaseA3 = store.add(nv::VisionInput(inA), err);
+  auto leaseA3 = store.add(nv::VisionInput(inA), refused);
   CHECK(leaseA3 && leaseA3->base != baseA, "A re-added after eviction gets a fresh base");
   if (leaseA3) {
     std::vector<int32_t> idsA(static_cast<size_t>(leaseA3->tokens));

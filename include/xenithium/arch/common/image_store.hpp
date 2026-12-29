@@ -76,6 +76,13 @@ concept ImageTower = ImageInput<typename T::Input> &&
                        { ct.encodes_under_way() } -> std::convertible_to<int>;
                      };
 
+// What add() says when it refuses an image: why (the caller's answer differs: send a smaller image, or retry) and a
+// message naming the values.
+struct ImageAddError {
+  ImageRefusal why = ImageRefusal::never_fits;
+  std::string message;
+};
+
 namespace image_rows {
 
 // One encoded image as the encode's log line counts it.
@@ -149,22 +156,24 @@ class ImageStore {
     }
   };
 
-  // Any thread. The image (preprocessed) under its content key; nullptr + err when it does not fit the tower or the
-  // pool, or the pool cannot hold it now. host: the time it took so far (fetch, decode, resize, patchify); add() times
+  // Any thread. The image (preprocessed) under its content key; nullptr + err when it can never fit (the tower or the
+  // pool) or the pool cannot hold it now. host: the time it took so far (fetch, decode, resize, patchify); add() times
   // the key and keeps the sum for the encode's log line and stats().
-  std::shared_ptr<Lease> add(Input &&in, std::string &err, const util::ImageHostMs &host = {}) {
+  std::shared_ptr<Lease> add(Input &&in, ImageAddError &err, const util::ImageHostMs &host = {}) {
+    const auto refuse = [&err](ImageRefusal why, std::string message) {
+      err = {.why = why, .message = std::move(message)};
+      return nullptr;
+    };
     const int merge = vc_.merge;
     const int tokens = in.tokens(merge);
     const size_t values = static_cast<size_t>(std::max(in.patches_n(), 0)) * tower_->values_per_patch();
     if (in.gh <= 0 || in.gw <= 0 || in.patches_n() <= 0 || in.gh % merge || in.gw % merge || in.patches.size() != values) {
-      err = "invalid image grid " + std::to_string(in.gh) + " x " + std::to_string(in.gw) + " patches (merge " + std::to_string(merge) + ", " +
-            std::to_string(in.patches.size()) + " values for " + std::to_string(values) + ")";
-      return nullptr;
+      return refuse(ImageRefusal::never_fits, "invalid image grid " + std::to_string(in.gh) + " x " + std::to_string(in.gw) + " patches (merge " +
+                                                  std::to_string(merge) + ", " + std::to_string(in.patches.size()) + " values for " + std::to_string(values) + ")");
     }
-    if (in.patches_n() > tower_->max_patches()) {
-      err = "the image needs " + std::to_string(in.patches_n()) + " patches, more than the tower's " + std::to_string(tower_->max_patches());
-      return nullptr;
-    }
+    if (in.patches_n() > tower_->max_patches())
+      return refuse(ImageRefusal::never_fits,
+                    "the image needs " + std::to_string(in.patches_n()) + " patches, more than the tower's " + std::to_string(tower_->max_patches()));
     const auto key_t0 = Clock::now();
     const uint64_t key = std::max<uint64_t>(in.content_key(), 1);  // 0 = no image
     util::ImageHostMs spent = host;
@@ -176,22 +185,15 @@ class ImageStore {
     if (it != by_key_.end()) {
       ++stats_.hits;
     } else {
-      if (tokens > rows_) {
-        err = "the image needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
-        return nullptr;
-      }
+      if (tokens > rows_)
+        return refuse(ImageRefusal::never_fits,
+                      "the image needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")");
       int64_t row = free_row(tokens);
       while (row < 0) {
-        if (!evict_one()) {
-          err = "the server's image rows are all held by running requests; retry later";
-          return nullptr;
-        }
+        if (!evict_one()) return refuse(ImageRefusal::not_now, "the server's image rows are all held by running requests; retry later");
         row = free_row(tokens);
       }
-      if (next_base_ + tokens > INT32_MAX) {
-        err = "the server ran out of image token ids (restart it)";
-        return nullptr;
-      }
+      if (next_base_ + tokens > INT32_MAX) return refuse(ImageRefusal::not_now, "the server ran out of image token ids (restart it)");
       Entry e;
       e.base = next_base_, e.row = row, e.tokens = tokens;
       e.gh = in.gh / merge, e.gw = in.gw / merge;

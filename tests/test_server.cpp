@@ -40,6 +40,7 @@
 #include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/server/spec_cache.hpp"
+#include "xenithium/serve/backend.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/framed_constraint.hpp"
@@ -5551,6 +5552,14 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   expect(st2 == 200 && last_prompt() == tok.encode(rendered), "server: text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
 }
 
+// An image the store refuses is answered by why: one that never fits is the client's to shrink (400), one the rows
+// cannot hold now is to retry (503). The status follows the store's reason, not its message's wording.
+void test_image_refusal_status() {
+  using xenithium::arch::ImageRefusal;
+  expect(xenithium::serve::image_refusal_status(ImageRefusal::never_fits) == 400, "image refusal: never fits = 400");
+  expect(xenithium::serve::image_refusal_status(ImageRefusal::not_now) == 503, "image refusal: not now = 503");
+}
+
 void test_images(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -9982,6 +9991,7 @@ int main() {
   test_prefix_mark(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
+  test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
   test_responses(dir);

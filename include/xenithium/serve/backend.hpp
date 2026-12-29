@@ -117,6 +117,12 @@ std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, co
 std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, const Options &o);
 // "server: vision..." the load line of an arch that loaded its tower.
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s);
+// The HTTP status a media hook answers when the image store refuses an image: 400 for one that can never fit (the
+// client sends a smaller one), 503 for one the store cannot hold now (the client retries).
+[[nodiscard]] constexpr int image_refusal_status(arch::ImageRefusal why) {
+  constexpr int kBadRequest = 400, kServiceUnavailable = 503;
+  return why == arch::ImageRefusal::never_fits ? kBadRequest : kServiceUnavailable;
+}
 
 // Muse Glimmer's own tower: its plan (the tower and its image rows on every card), load and media hook. Its image rows
 // are the shared ImageStore (MuseVisionStore).
