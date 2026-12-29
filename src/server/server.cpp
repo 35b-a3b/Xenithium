@@ -2773,10 +2773,14 @@ struct Server::Impl final : core::EventSink {
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
-            // Muse's rendered part is pad-only; the arch's own image wrapper ids are inserted here numerically.
-            if (opt.muse_media) expanded.push_back(cfg.media->vision_start());
-            for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
-            if (opt.muse_media) expanded.push_back(cfg.media->vision_end());
+            if (!imgs[k].ids.empty()) {
+              expanded.insert(expanded.end(), imgs[k].ids.begin(), imgs[k].ids.end());
+            } else {
+              // Muse's rendered part is pad-only; the arch's own image wrapper ids are inserted here numerically.
+              if (opt.muse_media) expanded.push_back(cfg.media->vision_start());
+              for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+              if (opt.muse_media) expanded.push_back(cfg.media->vision_end());
+            }
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {

@@ -22,6 +22,7 @@
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision.hpp"
+#include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/finding.hpp"
 #include "xenithium/settings/rule.hpp"
@@ -39,6 +40,10 @@ namespace muse_glimmer {
 struct MuseVisionConfig;
 class MuseVisionStore;
 }  // namespace muse_glimmer
+namespace nemochonk {
+struct VisionConfig;
+class NemoVisionStore;
+}  // namespace nemochonk
 }  // namespace arch
 }  // namespace xenithium
 
@@ -135,6 +140,23 @@ std::unique_ptr<arch::muse_glimmer::MuseVisionStore> load_muse_vision(Fabric &fa
                                                                      int64_t vocab);
 std::unique_ptr<server::MediaHook> make_muse_vision_hook(arch::muse_glimmer::MuseVisionStore &store, const Options &o);
 void log_muse_vision(const arch::muse_glimmer::MuseVisionStore &store, const std::vector<double> &gib_per_card, double load_s);
+
+// NemoChonk's Pixtral tower (params.json vision_encoder), its own plan/store/hook beside Qwen and Muse so the other
+// paths stay untouched.
+struct NemoVisionPlan {
+  bool on = false;
+  arch::nemochonk::VisionConfig vc;
+  int max_patches = 0;
+  int64_t rows = 0;
+  std::vector<double> gib;
+  std::vector<size_t> bytes;
+  double max_gib() const { return gib.empty() ? 0.0 : *std::max_element(gib.begin(), gib.end()); }
+};
+NemoVisionPlan nemo_vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
+std::unique_ptr<arch::nemochonk::NemoVisionStore> load_nemo_vision(Fabric &fab, const Options &o, const NemoVisionPlan &vp,
+                                                                    int64_t vocab);
+std::unique_ptr<server::MediaHook> make_nemo_vision_hook(arch::nemochonk::NemoVisionStore &store, const Options &o);
+void log_nemo_vision(const arch::nemochonk::NemoVisionStore &store, const std::vector<double> &gib_per_card, double load_s);
 
 // ---- helpers shared by the backends (src/serve/backend.cpp) ----------------------------------------------------------
 

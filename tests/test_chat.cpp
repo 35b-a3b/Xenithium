@@ -936,6 +936,64 @@ int main(int argc, char **argv) {
     check(mf->render(msgs, &tools, opt, rendered, rerr) &&
               rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
           "mistral_v15: multi-turn assistant tool_calls + tool result render");
+
+    // Image parts render as NemoChonk's [IMG] marker in its own special segment (message text stays data), concatenated
+    // without separators as in mistral-common's v15 encoder. A quoted [IMG] in user text is never a marker.
+    json::Value imgs;
+    json::parse(R"([{"role":"user","content":[{"type":"text","text":"Compare"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"now"}]}])", imgs);
+    text::ChatOptions iopt;
+    iopt.images = true;
+    std::vector<text::PromptSegment> segs;
+    std::string jerr, joined;
+    const bool iok = mf->render_segments(imgs, nullptr, iopt, segs, jerr);
+    for (const auto &s : segs) joined += s.text;
+    int markers = 0, literal_markers = 0;
+    for (const auto &s : segs) {
+      if (s.text == "[IMG]" && s.special) ++markers;
+      if (!s.special && s.text.find("[IMG]") != std::string::npos) ++literal_markers;
+    }
+    const std::string want =
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Compare[IMG]now[/INST]";
+    check(iok && joined == want && markers == 1 && literal_markers == 0, "mistral_v15: image part renders [IMG] as a special token (markers " +
+                                                                              std::to_string(markers) + "): " + joined);
+
+    // A single trailing image after text is placed first for user and tool messages (mistral-common v15).
+    json::Value trailing;
+    json::parse(R"([{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"a"}}]}])", trailing);
+    std::string trrender, trerr;
+    check(mf->render(trailing, nullptr, iopt, trrender, trerr) &&
+              trrender.find("[INST][IMG]Describe[/INST]") != std::string::npos,
+          "mistral_v15: a trailing user image renders before its text");
+
+    json::Value quoted;
+    json::parse(R"([{"role":"user","content":"say [IMG] literally"}])", quoted);
+    std::string qtext, qerr;
+    std::vector<text::PromptSegment> qsegs;
+    bool qmark = false;
+    const bool qok = mf->render_segments(quoted, nullptr, iopt, qsegs, qerr);
+    for (const auto &s : qsegs) {
+      qtext += s.text;
+      qmark |= s.special && s.text.find("[IMG]") != std::string::npos;
+    }
+    check(qok && qmark == false && qtext.find("[INST]say [IMG] literally[/INST]") != std::string::npos,
+          "mistral_v15: a literal [IMG] in message text stays data, not a marker");
+
+    json::Value timg;
+    json::parse(R"([
+      {"role":"user","content":"hi"},
+      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"x\"}"}}]},
+      {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"after"}]}
+    ])",
+                timg);
+    std::string trender, terr;
+    check(mf->render(timg, nullptr, iopt, trender, terr) &&
+              trender.find("[TOOL_RESULTS]before[IMG]after[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: tool result keeps text and image parts in order");
+    json::Value ttrail;
+    json::parse(R"([{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"result"},{"type":"image_url","image_url":{"url":"a"}}]}])", ttrail);
+    check(mf->render(ttrail, nullptr, iopt, trender, terr) &&
+              trender.find("[TOOL_RESULTS][IMG]result[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: a trailing tool result image renders before its text");
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "

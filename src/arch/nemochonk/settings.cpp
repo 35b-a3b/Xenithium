@@ -20,7 +20,7 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
   } else {
     p.max_hot = 14848;
   }
-  p.has = {settings::Capability::drafter_switch, settings::Capability::two_stage_head};
+  p.has = {settings::Capability::drafter_switch, settings::Capability::two_stage_head, settings::Capability::vision};
   // Keys whose capability (dense_runtime_cards, step_graphs, expert_tiering, ...) would also claim settings it has not.
   p.reads = {"XEN_TP", "XEN_GRAPHS", "XEN_WIRE", "XEN_GDN_W4", "XEN_LM_HEAD", "XEN_HOT"};
   // Values the runtime has no path for are refused, never replaced by one it has.

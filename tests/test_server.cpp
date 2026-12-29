@@ -5449,6 +5449,7 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
   std::vector<xenithium::util::ImageHostMs> host;  // the server's fetch / decode times, in order
+  bool explicit_ids = false;  // NemoChonk-style Tokens::ids: features interleaved with real break / end marker ids
   bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
     if (img.w > 4000) {
       status = 400, err = "too big";
@@ -5456,7 +5457,14 @@ struct FakeMedia final : xenithium::server::MediaHook {
     }
     sizes.push_back({img.w, img.h});
     host.push_back(h);
-    out.base = next, out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
+    out.base = next;
+    if (explicit_ids) {
+      out.ids = {static_cast<int32_t>(next), static_cast<int32_t>(next) + 1, 12, static_cast<int32_t>(next) + 2,
+                 static_cast<int32_t>(next) + 3, 13};
+      out.count = static_cast<int>(out.ids.size());
+    } else {
+      out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
+    }
     out.lease = std::make_shared<int>(0);
     next += 1000;
     return true;
@@ -5742,6 +5750,32 @@ void test_images(const std::string &tokdir) {
     const json::Value *e3e = e3.get("error");
     const std::string *e3m = e3e ? e3e->get_string("message") : nullptr;
     expect(u3 == 400 && e3m && e3m->find("XEN_MEDIA_URLS") != std::string::npos, "server: --media-urls 0 refuses http URLs naming the switch (" + std::to_string(u3) + ")");
+  }
+  {  // explicit Tokens::ids (NemoChonk's [IMG] rows + [IMG_BREAK] / [IMG_END] markers) replace the placeholder in order
+    core::StubEngine stub4(sc);
+    RecEngine rec4(stub4);
+    FakeMedia media4;
+    media4.pad = media.pad;
+    media4.explicit_ids = true;
+    Running r4;
+    start_server(r4, rec4, tok, chat.get(), 0, {}, 2, &media4, kVocab);
+    int st4 = 0;
+    const auto v4 = post(r4.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Look\"}," + img_obj, ",\"prompt_logprobs\":0"), &st4);
+    std::vector<int32_t> g;
+    {
+      std::lock_guard<std::mutex> lk(rec4.mu);
+      if (!rec4.got.empty()) g = rec4.got.back().first;
+    }
+    const std::vector<int32_t> want = {vs, 300000, 300001, 12, 300002, 300003, 13, ve};
+    const bool found = std::search(g.begin(), g.end(), want.begin(), want.end()) != g.end();
+    bool pad_listed = false;
+    if (const json::Value *pl = v4.get_array("prompt_logprobs"))
+      for (const auto &entry : pl->arr)
+        if (entry.is_object())
+          for (const auto &kv : entry.obj) pad_listed |= kv.first == std::to_string(media4.pad);
+    expect(st4 == 200 && found && pad_listed && std::count(g.begin(), g.end(), media4.pad) == 0,
+           "server: explicit Tokens::ids replace the image placeholder in order; prompt_logprobs list the image token (" + std::to_string(st4) +
+               ", found " + std::to_string(found) + ", pad " + std::to_string(pad_listed) + ")");
   }
 }
 
