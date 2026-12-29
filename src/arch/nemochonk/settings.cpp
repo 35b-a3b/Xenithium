@@ -35,7 +35,11 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
       {.key = "XEN_LM_HEAD", .without = {"int4", "int4-rescore"}, .why = "the int8 head only for nemochonk (auto or int8)"},
   };
   p.rules = {{.id = "kv-pool.fixed-per-slot", .keys = {"XEN_KV_POOL_TOKENS"}, .when = settings::never(),
-              .why = "nemochonk allocates max context x slots at load: size it with XEN_CONTEXT and XEN_SLOTS"}};
+              .why = "nemochonk allocates max context x slots at load: size it with XEN_CONTEXT and XEN_SLOTS"},
+             {.id = "video.images-only", .keys = {"XEN_VISION_FFMPEG", "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"}, .when = settings::never(),
+              .why = "nemochonk's Pixtral tower takes images only: a video part answers 400"},
+             {.id = "vision-profile.other-towers", .keys = {"XEN_VISION_PROFILE"}, .when = settings::never(),
+              .why = "the encode profile is the qwen38 / 27B tower's; nemochonk logs each image's encode time anyway"}};
   return p;
 }
 
