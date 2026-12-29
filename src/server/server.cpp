@@ -41,6 +41,7 @@
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/grammar_checker.hpp"
+#include "xenithium/server/lane_workers.hpp"
 #include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
@@ -361,8 +362,9 @@ struct ConstraintRequest {
   std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
 };
 
-// Where prepare() left a request: ready to commit, or refused (Prepared::err).
-enum class PrepareStep : uint8_t { ready, refused };
+// Where prepare() left a request: ready to commit, refused (Prepared::err), or waiting for the worker of a grammar lane
+// (Prepared::grammar_lane), which compiles its grammar and finishes it.
+enum class PrepareStep : uint8_t { ready, refused, deferred };
 
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
 // the decoded text must follow; guided_regex / guided_grammar, structured_outputs regex / grammar / structural_tag
@@ -723,8 +725,9 @@ struct Server::Impl final : core::EventSink {
     // The client left while the job waited or ran (close_conn): prepare stops before its next image or video, so a
     // gone client's media work frees its lane at the part it is on.
     std::atomic<bool> abandoned{false};
-    std::chrono::steady_clock::time_point prep_started{};  // prep_s counts from here
+    std::chrono::steady_clock::time_point prep_started{};  // prep_s counts from here, a grammar lane's wait included
     std::optional<ConstraintRequest> constraint_request;   // the structured output asked for (attach_constraint)
+    std::optional<SpecCache::Lane> grammar_lane;           // PrepareStep::deferred: the lane whose worker finishes it
 
     // `e` is the answer instead of a generation.
     PrepareStep refuse(ApiError e) {
@@ -786,7 +789,10 @@ struct Server::Impl final : core::EventSink {
   int media_lanes = 1;  // max(1, prepare_threads - 1)
   int media_running = 0;  // under prep_mu
   std::vector<std::unique_ptr<Prepared>> prep_done;  // under ev_mu
-
+  // A client grammar that is not compiled yet leaves its prepare thread for the worker of its lane (SpecCache::Lane),
+  // which compiles it and hands the request back as a prepare thread does: a slow grammar, or one waiting behind it,
+  // never holds a prepare thread. One still queued after SpecCache::max_wait is answered busy then. Made in run().
+  std::optional<LaneWorkers<std::unique_ptr<Prepared>>> grammar_workers;
   // Sentinels for epoll_event.data.ptr.
   char listen_tag = 0, wake_tag = 0;
 
@@ -865,7 +871,7 @@ struct Server::Impl final : core::EventSink {
   // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
   // the native ones by its source text. lane: single for a source a client wrote.
   SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
-                                  text::StartWith start_with = {}) {
+                                  SpecCache::Wait wait, text::StartWith start_with = {}) {
     if (lane != SpecCache::Lane::open && source.size() > kMaxGrammarBytes)
       return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
     std::shared_ptr<const text::XgrammarVocab> xv;
@@ -890,7 +896,7 @@ struct Server::Impl final : core::EventSink {
                          if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
                        }
                        return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with);
-                     });
+                     }, wait);
   }
 
   // cfg.grammar_check with the vocabulary xvocab was built with
@@ -1013,6 +1019,8 @@ struct Server::Impl final : core::EventSink {
 
   void run() {
     media_lanes = std::max(1, cfg.prepare_threads - 1);
+    grammar_workers.emplace(SpecCache::kLanes, specs.max_wait(),
+                            [this](std::unique_ptr<Prepared> p, bool expired) { finish_constraint(std::move(p), expired); });
     for (int i = 0; i < cfg.prepare_threads; ++i) prep_threads.emplace_back([this] { prepare_loop(); });
     std::vector<epoll_event> events(256);
     std::vector<core::Event> batch;
@@ -1071,7 +1079,8 @@ struct Server::Impl final : core::EventSink {
     graveyard.clear();
   }
 
-  // Joins the prepare threads; connections still waiting on one are closed by now and deleted here.
+  // Joins the prepare threads, then the grammar workers (no prepare thread posts to them any more); connections still
+  // waiting on either are closed by now and deleted here.
   void stop_prepare() {
     {
       std::lock_guard<std::mutex> lk(prep_mu);
@@ -1081,6 +1090,7 @@ struct Server::Impl final : core::EventSink {
     for (auto& t : prep_threads) t.join();
     prep_threads.clear();
     std::vector<std::unique_ptr<Prepared>> left;
+    if (grammar_workers) left = grammar_workers->stop();
     for (auto& p : prep_jobs) left.push_back(std::move(p));
     prep_jobs.clear();
     {
@@ -1106,7 +1116,7 @@ struct Server::Impl final : core::EventSink {
         if (p->media_lane) ++media_running;
       }
       const bool media_lane = p->media_lane;
-      p->ok = prepare(*p) == PrepareStep::ready;
+      const PrepareStep step = prepare(*p);
       if (media_lane) {
         {
           std::lock_guard<std::mutex> lk(prep_mu);
@@ -1114,14 +1124,34 @@ struct Server::Impl final : core::EventSink {
         }
         prep_cv.notify_all();  // a media job may have waited for this lane
       }
-      bool signal = false;
-      {
-        std::lock_guard<std::mutex> lk(ev_mu);
-        prep_done.push_back(std::move(p));
-        if (!ev_signaled) signal = ev_signaled = true;
-      }
-      if (signal) wake();
+      pass_on(std::move(p), step);
     }
+  }
+
+  // Off the loop thread: a deferred request goes to its grammar lane's worker, any other back to the loop.
+  void pass_on(std::unique_ptr<Prepared> p, PrepareStep step) {
+    if (step == PrepareStep::deferred) {
+      const auto lane = static_cast<size_t>(p->grammar_lane.value());
+      grammar_workers->post(lane, std::move(p));
+      return;
+    }
+    p->ok = step == PrepareStep::ready;
+    bool signal = false;
+    {
+      std::lock_guard<std::mutex> lk(ev_mu);
+      prep_done.push_back(std::move(p));
+      if (!ev_signaled) signal = ev_signaled = true;
+    }
+    if (signal) wake();
+  }
+
+  // Grammar worker: compiles the deferred request's grammar here, or answers it busy when it waited for its lane past
+  // SpecCache::max_wait, as a bounded wait does. A client that left meanwhile is not compiled for.
+  void finish_constraint(std::unique_ptr<Prepared> p, bool expired) {
+    const PrepareStep step = p->abandoned ? p->refuse({400, "not prepared, the client closed its connection"})
+                                          : attach_constraint(*p, expired ? SpecCache::Wait::expired : SpecCache::Wait::bounded);
+    if (step == PrepareStep::ready) p->prep_s = p->seconds_preparing();
+    pass_on(std::move(p), step);
   }
 
   // Under prep_mu: the oldest job a thread may take now: any text job, a media job only while a media lane is free.
@@ -1147,10 +1177,16 @@ struct Server::Impl final : core::EventSink {
     // Anthropic image blocks carry no image_url key: the block's own "image" type names them
     p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
-    if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
-      p->ok = prepare(*p) == PrepareStep::ready;
-      if (p->ok) commit(c, *p);
-      else send_error(c, p->err, p->ka);
+    if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread, but for a grammar it defers
+      if (const PrepareStep step = prepare(*p); step != PrepareStep::deferred) {
+        p->ok = step == PrepareStep::ready;
+        if (p->ok) commit(c, *p);
+        else send_error(c, p->err, p->ka);
+        return;
+      }
+      c->preparing = true;
+      c->prep = p.get();
+      pass_on(std::move(p), PrepareStep::deferred);
       return;
     }
     c->preparing = true;
@@ -2496,7 +2532,7 @@ struct Server::Impl final : core::EventSink {
 
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
-  // inline with prepare_threads 0. Refused: p.err is the answer.
+  // inline with prepare_threads 0. A client grammar not compiled yet is deferred to its lane's worker.
   PrepareStep prepare(Prepared& p) {
     p.prep_started = std::chrono::steady_clock::now();
     const bool chat = p.chat;
@@ -2953,13 +2989,6 @@ struct Server::Impl final : core::EventSink {
             break;
           }
     }
-    if (constrained)
-      p.constraint_request = ConstraintRequest{.schema = std::move(constraint_schema),
-                                               .raw_choice = raw_choice,
-                                               .xg = std::move(xg),
-                                               .calls_only = std::move(calls_only),
-                                               .calls_or_answer = std::move(calls_or_answer)};
-    if (attach_constraint(p) == PrepareStep::refused) return PrepareStep::refused;
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
     if (!chat && !read_bool(r, "echo", echo, err)) return send_error(err);
@@ -2971,18 +3000,33 @@ struct Server::Impl final : core::EventSink {
     if (sp.prompt_logprobs >= 0 && !model.prompt_logprobs)
       return send_error({400, "prompt logprobs (prompt_logprobs, or echo with logprobs) are not supported by this engine yet",
                             "BadRequestError", "prompt_logprobs"});
-    p.prep_s = p.seconds_preparing();
-    return PrepareStep::ready;
+    if (constrained)
+      p.constraint_request = ConstraintRequest{.schema = std::move(constraint_schema),
+                                               .raw_choice = raw_choice,
+                                               .xg = std::move(xg),
+                                               .calls_only = std::move(calls_only),
+                                               .calls_or_answer = std::move(calls_or_answer)};
+    const PrepareStep step = attach_constraint(p, grammar_workers ? SpecCache::Wait::defer : SpecCache::Wait::bounded);
+    if (step == PrepareStep::ready) p.prep_s = p.seconds_preparing();
+    return step;
   }
 
-  // The request's structured output as a constraint on p.sp, its specs from the cache or compiled here.
-  PrepareStep attach_constraint(Prepared& p) {
+  // The request's structured output as a constraint on p.sp, its specs from the cache or compiled here. With Wait::defer
+  // (prepare threads) a client grammar its lane must compile comes back deferred, p.grammar_lane set; that lane's worker
+  // calls this again with Wait::bounded (or Wait::expired). Each call rebuilds p.sp's constraint from the start, so the
+  // second call gives the constraint the first would have, its specs from the cache or compiled on the worker.
+  PrepareStep attach_constraint(Prepared& p, SpecCache::Wait wait) {
     if (!p.constraint_request) return PrepareStep::ready;
     const auto& [constraint_schema, raw_choice, xg, calls_only, calls_or_answer] = *p.constraint_request;
     const bool chat = p.chat, thinking = p.thinking;
     const std::vector<int32_t>& prompt = p.prompt;
     int& forced = p.forced;
     core::SamplingParams& sp = p.sp;
+    sp.constraint = nullptr;
+    const auto deferred = [&p](const SpecCache::Result& c) {
+      p.grammar_lane = c.deferred;
+      return c.deferred.has_value();
+    };
     // a thinking chat is constrained after its reasoning ends (</think>)
     const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
     const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
@@ -2993,7 +3037,8 @@ struct Server::Impl final : core::EventSink {
       return p.refuse(e);
     };
     SpecCache::Result own;
-    if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
+    if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single, wait);
+    if (deferred(own)) return PrepareStep::deferred;
     if (own.spec) {
       sp.constraint = own.spec;
       forced = 0;  // read as any reply's calls
@@ -3004,7 +3049,8 @@ struct Server::Impl final : core::EventSink {
       // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
       text::StartWith with;
       if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
-      const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
+      const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, wait, with);
+      if (deferred(c)) return PrepareStep::deferred;
       sp.constraint = c.spec;
       sp.constraint_optional = xg.server_chosen;
       // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
@@ -3029,7 +3075,8 @@ struct Server::Impl final : core::EventSink {
       if (!dropped.empty()) {
         c.err = "the schema rule " + dropped + " cannot be enforced";
       } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
-        SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
+        SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single, wait);
+        if (deferred(x)) return PrepareStep::deferred;
         if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
         c = std::move(x);
         // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
@@ -3048,7 +3095,8 @@ struct Server::Impl final : core::EventSink {
     // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
     const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
     if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
-      const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
+      const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single, wait);
+      if (deferred(c)) return PrepareStep::deferred;
       // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
       if (c.busy) {
         static std::once_flag told;

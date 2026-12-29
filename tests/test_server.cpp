@@ -38,6 +38,7 @@
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/grammar_checker.hpp"
+#include "xenithium/server/lane_workers.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/server/spec_cache.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -2612,6 +2613,89 @@ void test_spec_cache() {
          "spec cache: while a client's grammar compiles, another is told to retry; schemas and cached grammars are served");
   expect(cache.get("other", Lane::single, good).spec == spec && cache.get("slow", Lane::single, good).spec == spec,
          "spec cache: once it is done the others compile, and it is cached");
+
+  // Wait::defer (a prepare thread): a client grammar not cached comes back for its lane's worker, nothing compiled; a
+  // cached one, a kept failure and Lane::open are answered as before. Wait::expired (a worker's queue ran out): busy.
+  const int before = compiles;
+  const auto deferred = cache.get("new", Lane::single, good, SpecCache::Wait::defer);
+  const auto deferred_limits = cache.get("new limits", Lane::limits, good, SpecCache::Wait::defer);
+  const bool defer_served = cache.get("a", Lane::single, good, SpecCache::Wait::defer).spec == spec &&
+                            cache.get("b", Lane::single, bad, SpecCache::Wait::defer).err == "no" &&
+                            cache.get("open new", Lane::open, good, SpecCache::Wait::defer).spec == spec;
+  expect(deferred.deferred == Lane::single && !deferred.spec && !deferred.busy && deferred_limits.deferred == Lane::limits && defer_served &&
+             compiles == before + 1,
+         "spec cache: Wait::defer leaves a client grammar not cached to its lane, serves the cache and compiles Lane::open");
+  const auto expired = cache.get("new", Lane::single, good, SpecCache::Wait::expired);
+  expect(expired.busy && !expired.spec && !expired.deferred && expired.err.find("retry later") != std::string::npos &&
+             cache.get("a", Lane::single, good, SpecCache::Wait::expired).spec == spec && compiles == before + 1,
+         "spec cache: Wait::expired answers a client grammar not cached as busy and serves the cache");
+}
+
+// One worker per lane, first in first out; a job queued past the wait is run as expired at its deadline, not after the
+// job in front of it; stop() returns the jobs no thread took.
+void test_lane_workers() {
+  using namespace std::chrono_literals;
+  using xenithium::server::LaneWorkers;
+  constexpr auto kWait = 300ms;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::string> ran;  // "<job>" or "<job>!" (expired), in the order they ran
+  std::promise<void> held_started, release_held;
+  std::shared_future<void> release = release_held.get_future().share();
+  LaneWorkers<std::string> w(2, kWait, [&](std::string job, bool expired) {
+    if (job == "held") {
+      held_started.set_value();
+      release.wait();
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    ran.push_back(job + (expired ? "!" : ""));
+    cv.notify_all();
+  });
+  const auto ran_has = [&](size_t n, std::chrono::milliseconds within) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, within, [&] { return ran.size() >= n; });
+  };
+  w.post(0, "held");
+  held_started.get_future().wait();
+  w.post(0, "behind");
+  w.post(1, "beside");
+  const bool beside_first = ran_has(1, 2000ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool behind_expired = ran_has(2, 2000ms);
+  const double behind_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  release_held.set_value();
+  ran_has(3, 2000ms);
+  w.post(1, "after");
+  ran_has(4, 2000ms);
+  std::vector<std::string> seen;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    seen = ran;
+  }
+  std::string order;
+  for (const std::string &s : seen) order += s + " ";
+  expect(beside_first && behind_expired && order == "beside behind! held after ",
+         "lane workers: a lane runs beside a held one; a job behind it expires at its deadline, before the held job ends (" + order +
+             std::to_string(static_cast<int>(behind_ms)) + " ms)");
+
+  std::promise<void> started2, release2;
+  std::shared_future<void> rel2 = release2.get_future().share();
+  LaneWorkers<std::string> s(1, 10s, [&](std::string job, bool) {
+    if (job == "held") {
+      started2.set_value();
+      rel2.wait();
+    }
+  });
+  s.post(0, "held");
+  started2.get_future().wait();
+  s.post(0, "queued");
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(50ms);
+    release2.set_value();
+  });
+  const std::vector<std::string> left = s.stop();
+  releaser.join();
+  expect(left.size() == 1 && left[0] == "queued", "lane workers: stop() lets the running job end and returns the queued one");
 }
 
 // The grammar checker's child, played by a shell: answers, the time limit, the memory limit, the mask time limit, a child that
@@ -5966,6 +6050,86 @@ void test_media_lane(const std::string &tokdir) {
   const std::string *em = ee ? ee->get_string("message") : nullptr;
   expect(escaped == 400 && em && em->find("escape") != std::string::npos,
          "server: media keys written with JSON escapes are refused (" + std::to_string(escaped) + ")");
+}
+
+// A client grammar not compiled yet leaves its prepare thread for its lane's worker, so slow grammars never hold every
+// prepare thread: with two threads, a regex (one lane) and a schema with number limits (the other lane) both stuck in
+// the grammar check, a plain chat is still answered. A third grammar queued behind the held regex is told to retry when
+// the lanes' wait (SpecCache::max_wait) is over, not when the regex ends; the held ones finish once released. With no
+// prepare threads the loop thread defers it the same way.
+void test_grammar_lanes(const std::string &tokdir) {
+  if (!text::xgrammar_available()) {
+    std::printf("server: built without xgrammar, the grammar lanes' cases skipped\n");
+    return;
+  }
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-grammar-lanes-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  std::filesystem::remove(dir / "release");
+  // The grammar checker's child, played by a shell: a source naming "hold" (the regexes) or "minimum" (the schema)
+  // marks itself held (a file per kind) and passes once the test makes the release file; any other source passes.
+  const std::string d = dir.string();
+  const std::string child = "echo ready; while read kind n; do s=$(head -c $n); case $s in *hold*|*minimum*) touch " + d +
+                            "/held-$kind; while [ ! -e " + d + "/release ]; do sleep 0.01; done;; esac; echo '{\"ok\":true}'; done";
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, kVocab, nullptr,
+               [&](xenithium::server::Config &cfg) { cfg.grammar_check = {"/bin/sh", "-c", child}; });
+  const auto completion_status = [&](const std::string &guided) {
+    try {
+      return xenithium::http::request("POST", r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4," + guided + "}", 30).status;
+    } catch (const std::exception &) {
+      return 0;
+    }
+  };
+  int regex_status = 0, schema_status = 0;
+  std::thread regex([&] { regex_status = completion_status("\"guided_regex\":\"holdA\""); });
+  std::thread schema([&] { schema_status = completion_status(R"("guided_json":{"type":"integer","minimum":1,"maximum":10})"); });
+  const auto held = [&](const char *kind) { return std::filesystem::exists(dir / (std::string("held-") + kind)); };
+  for (int i = 0; i < 500 && !(held("regex") && held("json_schema")); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const bool both_held = held("regex") && held("json_schema");
+  xenithium::http::Response behind;
+  std::thread queued([&] {
+    try {
+      behind = xenithium::http::request("POST", r.base + "/v1/completions", R"({"prompt":"x","max_tokens":4,"guided_regex":"holdC"})", 6);
+    } catch (const std::exception &) {  // no answer within 6 s: status 0
+    }
+  });
+  int text_status = 0;  // 0: no answer within 3 s (every prepare thread held)
+  try {
+    text_status = xenithium::http::request("POST", r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", 3).status;
+  } catch (const std::exception &) {
+  }
+  queued.join();  // answered at the lanes' wait while the regex in front of it is still held
+  const bool still_held = !std::filesystem::exists(dir / "release");
+  std::ofstream(dir / "release").put('\n');
+  regex.join();
+  schema.join();
+  expect(both_held && text_status == 200, "server: a chat is answered while a regex and a schema with number limits hold their grammar check (" +
+                                              std::to_string(text_status) + ")");
+  expect(still_held && behind.status == 503 && behind.body.find("retry later") != std::string::npos,
+         "server: a grammar queued behind a held one is told to retry at the lanes' wait (" + std::to_string(behind.status) + ")");
+  expect(regex_status == 200 && schema_status == 200,
+         "server: the held grammars finish once released (" + std::to_string(regex_status) + ", " + std::to_string(schema_status) + ")");
+
+  core::StubEngine inline_stub(sc);
+  Running inline_server;
+  start_server(inline_server, inline_stub, tok, chat.get(), 0, {}, 0, nullptr, kVocab, nullptr,
+               [&](xenithium::server::Config &cfg) { cfg.grammar_check = {"/bin/sh", "-c", child}; });
+  int inline_status = 0;
+  post(inline_server.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"b+\"}", &inline_status);
+  expect(inline_status == 200, "server: with no prepare threads a client grammar is compiled on its lane's worker (" + std::to_string(inline_status) + ")");
+  std::filesystem::remove_all(dir);
 }
 
 
@@ -10056,6 +10220,7 @@ int main() {
   test_jump_forward();
   test_grammar_checker();
   test_spec_cache();
+  test_lane_workers();
   test_structured_fields_pass();
   test_foreign_draft_cands();
   test_waiting_constraint_not_copied();
@@ -10097,6 +10262,7 @@ int main() {
   test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
+  test_grammar_lanes(dir);
   test_responses(dir);
   test_responses_tools(dir);
   test_responses_codex_translation();
