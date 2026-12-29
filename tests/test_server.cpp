@@ -1924,8 +1924,8 @@ void test_masked_cands() {
   }
 }
 
-// A request whose allowed candidates cannot decide its rows (sampled, top_k 20, a mask with ~10 allowed candidates)
-// goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
+// Two reports of one token's logprob agree: the same rank and top list, values within 1e-4 (with candidates they come
+// from the model's candidate records, without from the full row: two computations of one number).
 bool same_logprob(const core::TokenLogprob &a, const core::TokenLogprob &b) {
   const auto near = [](float x, float y) { return x == y || (std::isnan(x) && std::isnan(y)) || std::fabs(x - y) < 1e-4f; };  // nan: a row of -inf
   bool ok = a.rank == b.rank && near(a.logprob, b.logprob) && a.top.size() == b.top.size();
@@ -1978,6 +1978,8 @@ void test_cand_fallback_logprobs() {
   }
 }
 
+// A request whose allowed candidates cannot decide its rows (sampled, top_k 20, a mask with ~10 allowed candidates)
+// goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
 void test_cand_fallback() {
   const int V = 4096;
   for (const int depth : {3, 0}) {  // speculative steps, and plain decode steps
