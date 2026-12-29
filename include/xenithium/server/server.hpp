@@ -55,8 +55,8 @@ class MediaHook {
     std::shared_ptr<void> lease;
     int64_t base = 0;  // ids base.. base + count - 1 when ids is empty
     int count = 0;     // expanded prompt tokens (including marker tokens when ids is present)
-    // Optional explicit prompt ids. NemoChonk's Pixtral stream interleaves virtual feature ids with real
-    // [IMG_BREAK] / [IMG_END] marker ids; the older contiguous base/count form remains the default for Qwen, Muse and video.
+    // The prompt ids in full, when the image's feature ids are interleaved with real marker ids (a row-break id after
+    // each row of features, an end id after the last); empty = the contiguous base .. base + count - 1.
     std::vector<int32_t> ids;
   };
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server

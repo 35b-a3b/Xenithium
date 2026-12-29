@@ -2,4 +2,4 @@
 xenithium_arch_sources(
   HOST   arch.cpp settings.cpp vision.cpp
   DEVICE kernels.cpp prefill_kernels.cpp model.cpp vision_tower.cpp vision_store.cpp
-  SERVE  serve.cpp)
+  SERVE  serve.cpp vision_serve.cpp)
