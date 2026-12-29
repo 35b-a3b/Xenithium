@@ -1,6 +1,7 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2).
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/prefill_kernels.hpp"
+#include "xenithium/arch/nemochonk/vision_device.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -356,8 +357,9 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int>, Entry> map;
   // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
-  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
-  std::map<std::tuple<int, int, int, int, int, int>, Entry> accept_map;
+  // Keyed by (n_segs, seg_rows, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
+  // seg_rows: the commit reads row seg * seg_rows + keep - 1 of the verify snapshots, and a recording holds seg_rows.
+  std::map<std::tuple<int, int, int, int, int, int, int>, Entry> accept_map;
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt)
@@ -2105,7 +2107,7 @@ void Model::mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf1
     auto &cm = *card_[c];
     bf16 *normed = half == 1 ? cm.x_attn : cm.x_ffn;
     if (c < half) {
-      k::embed_gather(q, embed_host_, tok_in[c], rows, H, 1, cm.mtp_e);
+      embed_rows(q, c, tok_in[c], rows, 1, cm.mtp_e);
       rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, normed);
     } else {
       rmsnorm_bf16(q, rows, H, h_in[c], cm.mtp.norm_h, eps, normed);
@@ -2313,16 +2315,46 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   }
 }
 
+void Model::set_vision(NemoVisionStore *store) {
+  if (!store) return;
+  if (store->vocab() != cfg_.vocab) throw std::invalid_argument("nemochonk: the image store's vocabulary differs");
+  if (store->cards() < nc_)
+    throw std::invalid_argument("nemochonk: the image store holds rows on " + std::to_string(store->cards()) + " cards, the model gathers on " +
+                                std::to_string(nc_));
+  if (store->config().out_hidden != cfg_.hidden)
+    throw std::invalid_argument("nemochonk: the image store's projected width differs from the text hidden size");
+  vis_ = store;
+}
+
+const int32_t *Model::vis_map(const int32_t *tokens, int n) {
+  if (!vis_) return tokens;
+  vis_buf_.resize(static_cast<size_t>(n));
+  vis_->prepare(tokens, n, vis_buf_.data());
+  return vis_buf_.data();
+}
+
+sycl::event Model::embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, bf16 *out) {
+  if (!vis_) return k::embed_gather(q, embed_host_, ids, rows, cfg_.hidden, streams, out);
+  return k::embed_gather_ext(q, embed_host_, ids, rows, cfg_.hidden, streams, out,
+                             static_cast<const bf16 *>(vis_->pool(static_cast<size_t>(c))), static_cast<int32_t>(vis_->vocab()));
+}
+
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   if (n <= 0 || n > chunk_) throw std::invalid_argument("nemochonk: prefill n out of range");
   const int64_t pos0 = pos_[static_cast<size_t>(slot)];
   if (pos0 + n > cap_) throw std::runtime_error("nemochonk: context capacity exceeded");
+  tokens = vis_map(tokens, n);
+  int32_t next_mapped = next_tok;
+  if (mtp_loaded_ && vis_ && next_tok >= 0 && next_tok >= vis_->vocab()) vis_->prepare(&next_tok, 1, &next_mapped);
 
   const auto t0 = Clock::now();
   if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
     mtp_needs_prev_[static_cast<size_t>(slot)] = false;
-    if (pos0 > 0) run_mtp_prefill_kv(slot, pos0 - 1, 1, tokens, /*from_last_h=*/true);
+    if (pos0 > 0) {
+      const int32_t prev_tok = tokens[0];
+      run_mtp_prefill_kv(slot, pos0 - 1, 1, &prev_tok, /*from_last_h=*/true);
+    }
   }
   const int pp = prefill_tok_parity_;
   prefill_tok_parity_ ^= 1;
@@ -2332,7 +2364,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     h_prefill_tok_evs_[pp].push_back(q.memcpy(card_[c]->d_tokens, h_prefill_tokens_[pp], static_cast<size_t>(n) * sizeof(int32_t)));
-    auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, n, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+    auto ee = embed_rows(q, c, card_[c]->d_tokens, n, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
   run_blocks(n, true, slot, pos0, 0);
@@ -2342,7 +2374,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
     if (kv_rows > 0) {
       std::vector<int32_t> nxt(static_cast<size_t>(kv_rows));
       for (int i = 0; i < n - 1; ++i) nxt[static_cast<size_t>(i)] = tokens[i + 1];
-      if (next_tok >= 0) nxt[static_cast<size_t>(n - 1)] = next_tok;
+      if (next_tok >= 0) nxt[static_cast<size_t>(n - 1)] = next_mapped;
       run_mtp_prefill_kv(slot, pos0, kv_rows, nxt.data());
     }
   }
@@ -2434,7 +2466,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
           q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t));
           q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t));
           q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t));
-          k::embed_gather(q, embed_host_, card_[c]->d_tokens, batch, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+          embed_rows(q, c, card_[c]->d_tokens, batch, cfg_.num_residuals, card_[c]->R);
         }
         run_blocks(batch, false, -1, 0, decode_grid_len);
         run_head(batch, 0);
@@ -2468,7 +2500,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t)));
-    auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, batch, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+    auto ee = embed_rows(q, c, card_[c]->d_tokens, batch, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
   run_blocks(batch, false, -1, 0, decode_grid_len);
@@ -2653,7 +2685,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
           q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t));
           q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t));
           q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
-          k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+          embed_rows(q, c, card_[c]->d_tokens, total_rows, cfg_.num_residuals, card_[c]->R);
         }
         run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
         run_head(total_rows, 0, false, -1, /*save_verify_h=*/true);
@@ -2689,7 +2721,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t)));
-    k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+    embed_rows(q, c, card_[c]->d_tokens, total_rows, cfg_.num_residuals, card_[c]->R);
   }
   run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
   run_head(total_rows, 0, false, -1, /*save_verify_h=*/true);
@@ -2812,7 +2844,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     namespace sx = sycl::ext::oneapi::experimental;
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
     const int start_p = (wire_parity_ << 1) | rows_wire_parity_;
-    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
+    const auto key = std::make_tuple(n_segs, verify_seg_rows_, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
     auto it = graphs_->accept_map.find(key);
     if (it == graphs_->accept_map.end()) {
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();

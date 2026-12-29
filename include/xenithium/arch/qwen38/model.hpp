@@ -52,15 +52,13 @@
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
 
-namespace xenithium::arch {
-class VisionStore;
-}
 namespace xenithium::kernels {
 struct QuadOwnerSum;
 }
@@ -466,7 +464,7 @@ struct ModelLoadStats {
   int w4_overrides = 0;               // plan matrices switched int8 -> int4 RTN (ModelOptions:w4_tensors)
   double mtp_s = 0;                   // drafter load (dense + experts read, requant, pack, upload)
   int64_t mtp_scales_inexact = -1;    // drafter g128 scales not exact in fp16 (-1 = no drafter)
-  double mtp_requant_err = 0;         // drafter experts: rms(g128 - g32) / rms(g32), all weights
+  double mtp_requant_err = 0;         // drafter experts: rms(g128 - stored) / rms(stored), all weights (stored: g32 or BF16)
   uint64_t mtp_vram = 0;              // drafter bytes per card (dense + experts + KV)
   int mtp_bf16_overrides = 0;         // drafter plan matrices switched int8 -> bf16 (ModelOptions::mtp_bf16_tensors)
 };

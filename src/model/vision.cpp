@@ -416,6 +416,8 @@ uint64_t content_hash(const VisionInput &in, util::Workers &workers) {
   return content_hash(std::span<const uint16_t>(in.patches.data(), in.patches.size()), in.gh, in.gw, in.video, workers);
 }
 
+uint64_t VisionInput::content_key() const { return content_hash(*this); }
+
 uint64_t content_hash(std::span<const uint16_t> patches, int gh, int gw, bool video, util::Workers &workers) {
   const auto *bytes = reinterpret_cast<const uint8_t *>(patches.data());
   const size_t total = patches.size_bytes();

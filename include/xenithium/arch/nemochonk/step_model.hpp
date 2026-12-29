@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/arch/nemochonk/vision_device.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
 namespace xenithium::arch::nemochonk {
@@ -19,6 +20,14 @@ class StepModelAdapter final : public core::StepModel {
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override { m_.begin_sequence(slot); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
+  bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override {
+    (void)slot;  // the images are the store's, not the slot's
+    return m_.vision() && m_.vision()->encode_ahead(tokens, n);
+  }
+  bool prefill_inputs_advance(double budget_ms) override { return !m_.vision() || m_.vision()->encode_advance(budget_ms); }
+  void prefill_inputs_abort() override {
+    if (m_.vision()) m_.vision()->encode_drop();
+  }
   int32_t prefill_pick() override { return m_.prefill_pick(); }
   void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
   void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }

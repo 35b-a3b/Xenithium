@@ -9,11 +9,11 @@
 xenithium_kernel_family(gemm
   SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp
-  REF     lora_ref.cpp)
+  REF     lora_ref.cpp w4a16_ref.cpp)
 xenithium_kernel_family(attention
   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
   XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp
-  REF     qsa_ref.cpp)
+  REF     qsa_ref.cpp gqa_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
   XL      gdn_scan.cpp gdn_core16.cpp gdp_rows.cpp)
@@ -47,7 +47,7 @@ set_target_properties(xenithium_pack PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(xenithium_pack PUBLIC Threads::Threads)  # the MoE CPU path's pool (moe/moe_cpu.cpp)
 
 add_library(xenithium_kernels_xl SHARED ${XENITHIUM_KERNELS_XL})
-target_compile_options(xenithium_kernels_xl PRIVATE ${XENITHIUM_SYCL_FLAGS})
+target_compile_options(xenithium_kernels_xl PRIVATE ${XENITHIUM_SYCL_FLAGS} ${XENITHIUM_LINE_TABLES})
 target_link_options(xenithium_kernels_xl PRIVATE -fsycl -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS} "-fsycl-targets=${XENITHIUM_SYCL_TARGET}"
                     "-Xsycl-target-backend=${XENITHIUM_SYCL_TARGET}" "-device ${XENITHIUM_SYCL_DEVICE} -options -doubleGRF")
 target_include_directories(xenithium_kernels_xl PUBLIC ${PROJECT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

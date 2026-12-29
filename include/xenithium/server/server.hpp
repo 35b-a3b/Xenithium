@@ -53,8 +53,11 @@ class MediaHook {
   virtual ~MediaHook() = default;
   struct Tokens {
     std::shared_ptr<void> lease;
-    int64_t base = 0;  // ids base.. base + count - 1
-    int count = 0;
+    int64_t base = 0;  // ids base.. base + count - 1 when ids is empty
+    int count = 0;     // expanded prompt tokens (including marker tokens when ids is present)
+    // The prompt ids in full, when the image's feature ids are interleaved with real marker ids (a row-break id after
+    // each row of features, an end id after the last); empty = the contiguous base .. base + count - 1.
+    std::vector<int32_t> ids;
   };
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
   // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).

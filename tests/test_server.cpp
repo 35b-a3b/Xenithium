@@ -40,8 +40,10 @@
 #include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/server/spec_cache.hpp"
+#include "xenithium/serve/backend.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -661,8 +663,41 @@ class FakeModel final : public core::StepModel {
   static constexpr uint64_t kSnapHostBytes = 3 << 20;
   std::optional<uint64_t> snap_host_bytes() const override { return kSnapHostBytes; }
   int budget_align = 0;
-  int prefill_budget_align() const override { return budget_align ? budget_align : snap_align(); }
+  int prefill_budget_align() const override { return budget_align ? budget_align : core::StepModel::prefill_budget_align(); }
   int snap_align() const override { return align; }
+  // StepModel::prefill_min_rows: a later call of fewer rows, or one off its multiples, is an error
+  int min_rows = 0;
+  int prefill_min_rows() const override { return min_rows; }
+  // Snapshots from inside a call (inside = true): snap_arm's position must lie strictly inside the slot's next call, at
+  // a multiple of align
+  bool inside = false;
+  int arm_slot_ = -1, taken_inside = 0;
+  int64_t arm_pos_ = -1;
+  FSnap capt_;
+  bool snap_inside() const override { return inside; }
+  void snap_arm(int s, int64_t pos) override { arm_slot_ = s, arm_pos_ = pos; }
+  void capture_inside(int s, size_t p0) {  // from prefill(), its rows appended
+    capt_ = {};
+    if (arm_slot_ != s) return;
+    const auto &h = hist_.at(static_cast<size_t>(s));
+    if (arm_pos_ % align != 0 || arm_pos_ <= static_cast<int64_t>(p0) || arm_pos_ >= static_cast<int64_t>(h.size())) ++snap_errors, ++errors;
+    else capt_ = {s, {h.begin(), h.begin() + static_cast<std::ptrdiff_t>(arm_pos_)}, true, tier_of(s)};
+    arm_slot_ = -1;
+  }
+  int snap_take() override {
+    if (!capt_.used) return -2;
+    int used = 0, id = -1;
+    for (size_t i = 0; i < fsnaps.size(); ++i) {
+      used += fsnaps[i].used;
+      if (!fsnaps[i].used && id < 0) id = static_cast<int>(i);
+    }
+    if (used >= snap_cap) return -1;
+    if (id < 0) fsnaps.emplace_back(), id = static_cast<int>(fsnaps.size()) - 1;
+    fsnaps[static_cast<size_t>(id)] = capt_;
+    capt_ = {};
+    ++saves, ++taken_inside;
+    return id;
+  }
   int snap_save(int s) override {
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
     int used = 0, id = -1;
@@ -809,7 +844,7 @@ class FakeModel final : public core::StepModel {
     shared_pages_.resize(hist_.size(), 0);
     shared_pages_[static_cast<size_t>(s)] = 0;
   }
-  int max_held = 0, kv_misses = 0;
+  int max_held = 0, kv_misses = 0, short_calls = 0;
   // KV lending (qwen38-like): lend_keep > 0 = a slot holding more than lend_keep tokens keeps lent experts
   // out; a reservation lends experts back when the pool's held tokens would pass lend_limit; idle_work counts calls.
   int64_t lend_keep = 0, lend_limit = 0;
@@ -835,12 +870,15 @@ class FakeModel final : public core::StepModel {
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
     encode_inside(t, n, next);
     auto &h = hist_[static_cast<size_t>(s)];
+    const size_t p0 = h.size();
+    if (min_rows > 0 && p0 > 0 && (n < min_rows || p0 % static_cast<size_t>(std::min(align, min_rows)) != 0)) ++errors, ++short_calls;
     check_resume(s, t[0]);
     for (int j = 0; j < n; ++j) {
       write_row(s, h.size() + static_cast<size_t>(j), t[j]);
       write_drow(s, h.size() + static_cast<size_t>(j), j + 1 < n ? t[j + 1] : next);
     }
     h.insert(h.end(), t, t + n);
+    if (inside) capture_inside(s, p0);
     if (static_cast<int64_t>(h.size()) > cap_) ++errors;
     kv_check(s, h.size());
     tier_check(s, h.size());
@@ -1518,6 +1556,7 @@ struct Collect final : core::EventSink {
   std::map<uint64_t, core::Finish> fin;
   std::map<uint64_t, bool> stop_tok;
   std::map<uint64_t, int> lps;
+  std::map<uint64_t, std::vector<core::TokenLogprob>> lp;
   std::map<uint64_t, std::vector<int32_t>> cached;  // each event's cached_tokens report (>= 0)
   void on_events(const core::Event *e, size_t n) override {
     std::lock_guard<std::mutex> lk(mu);
@@ -1526,6 +1565,7 @@ struct Collect final : core::EventSink {
       auto &t = toks[e[i].id];
       t.insert(t.end(), e[i].tokens, e[i].tokens + e[i].n);
       lps[e[i].id] += static_cast<int>(e[i].logprobs.size());
+      lp[e[i].id].insert(lp[e[i].id].end(), e[i].logprobs.begin(), e[i].logprobs.end());
       if (e[i].finish != core::Finish::none) {
         fin[e[i].id] = e[i].finish;
         stop_tok[e[i].id] = e[i].stop_token;
@@ -1885,6 +1925,60 @@ void test_masked_cands() {
   }
 }
 
+// Two reports of one token's logprob agree: the same rank and top list, values within 1e-4 (with candidates they come
+// from the model's candidate records, without from the full row: two computations of one number).
+bool same_logprob(const core::TokenLogprob &a, const core::TokenLogprob &b) {
+  const auto near = [](float x, float y) { return x == y || (std::isnan(x) && std::isnan(y)) || std::fabs(x - y) < 1e-4f; };  // nan: a row of -inf
+  bool ok = a.rank == b.rank && near(a.logprob, b.logprob) && a.top.size() == b.top.size();
+  for (size_t i = 0; ok && i < a.top.size(); ++i) ok = a.top[i].first == b.top[i].first && near(a.top[i].second, b.top[i].second);
+  return ok;
+}
+
+// The logprobs of a constrained request whose candidates cannot decide a row are those of the full row then read.
+void test_cand_fallback_logprobs() {
+  const int V = 4096;
+  for (const int depth : {3, 0}) {
+    std::vector<int32_t> toks[2];
+    std::vector<core::TokenLogprob> lp[2];
+    int calls = 0, full = 0;
+    for (int v = 0; v < 2; ++v) {
+      FakeModel fm(1, 4096, 16, V);
+      fm.rich = true;
+      fm.depth = depth;
+      fm.cand_T = v ? 32 : 0;
+      fm.dev_lp = true;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = false;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0.8f;
+      p.top_k = 20;
+      p.has_seed = true;
+      p.seed = 9;
+      p.max_tokens = 300;
+      p.ignore_eos = true;
+      p.logprobs = 5;
+      p.constraint = std::make_shared<HashMaskSpec>(V, 10, -1);
+      e.submit(1, prompt_of(3, 9), p);
+      c.wait(1, 60);
+      e.stop();
+      toks[v] = c.toks[1];
+      lp[v] = c.lp[1];
+      if (v) calls = fm.cand_calls, full = fm.logits_calls;
+    }
+    size_t wrong = 0;
+    const size_t n = std::min(lp[0].size(), lp[1].size());
+    for (size_t i = 0; i < n; ++i) wrong += !same_logprob(lp[0][i], lp[1][i]);
+    expect(toks[0].size() == 300 && toks[0] == toks[1] && lp[0].size() == 300 && lp[1].size() == 300 && calls > 0 && wrong == 0,
+           "masked cands: the logprobs are those of the full rows (" + std::to_string(wrong) + " of " + std::to_string(n) + " differ; " + std::to_string(calls) +
+               " candidate fetches, " + std::to_string(full) + " full-row fetches), depth " + std::to_string(depth) + (g_mask_sel ? ", selected under the mask" : ""));
+  }
+}
+
 // A request whose allowed candidates cannot decide its rows (sampled, top_k 20, a mask with ~10 allowed candidates)
 // goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
 void test_cand_fallback() {
@@ -1973,6 +2067,56 @@ struct ForcingSpec final : core::ConstraintSpec {
   explicit ForcingSpec(int64_t v) : V(v) {}
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ForcingMask>(V); }
 };
+
+// A format that frames its reasoning and its answer as messages (Muse): the headers, free reasoning, then the inner constraint.
+void test_framed_constraint() {
+  class Only final : public core::TokenConstraint {  // allows token 40, then 41, ...
+   public:
+    const uint64_t *allowed() override { return mask_ = {uint64_t{1} << next_, 0}, mask_.data(); }
+    void accept(int32_t t) override { bad_ |= t != next_++; }
+    bool failed() const override { return bad_; }
+    std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Only>(*this); }
+
+   private:
+    std::vector<uint64_t> mask_;
+    int next_ = 40;
+    bool bad_ = false;
+  };
+  class OnlySpec final : public core::ConstraintSpec {
+   public:
+    std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Only>(); }
+  };
+  // 1 to, 2 =self, 3 =user, 4 <|message|>, 5 <|eom|>, 6 <|start|>, 7 assistant
+  const auto frame = std::make_shared<const text::MessageFrame>(
+      text::MessageFrame{.think = {1, 2, 4}, .answer = {1, 3, 4}, .end = 5, .next = {6, 7, 1, 3, 4}, .vocab = 100});
+  const auto spec = text::frame_constraint(std::make_shared<OnlySpec>(), frame);
+  const auto only = [](core::TokenConstraint &c, std::vector<int32_t> want) {
+    const uint64_t *m = c.allowed();
+    for (int32_t t = 0; m && t < 100; ++t)
+      if (core::mask_allows(m, t) != (std::find(want.begin(), want.end(), t) != want.end())) return false;
+    return m != nullptr;
+  };
+  auto c = spec->start();
+  bool ok = only(*c, {1}) && c->waiting_for() == -1 && c->try_accept(1) && only(*c, {2, 3}) && !c->try_accept(9) && c->try_accept(2) && only(*c, {4}) && c->try_accept(4);
+  expect(ok, "framed constraint: the reply opens with a message header");
+  ok = !c->allowed() && c->waiting_for() == 5 && c->starts_at(5) && !c->starts_at(4);
+  for (const int32_t t : {50, 1, 3, 4, 41}) c->accept(t);  // a header's words inside the reasoning are text
+  expect(ok && !c->allowed() && !c->failed(), "framed constraint: the reasoning is free");
+  c->accept(5);
+  std::vector<int32_t> f, f2;
+  c->forced(f, 16);
+  c->forced(f2, 2);
+  auto copy = c->clone();
+  ok = f == frame->next && f2 == std::vector<int32_t>({6, 7}) && copy;
+  for (const int32_t t : frame->next) ok = ok && only(*copy, {t}) && copy->try_accept(t);
+  expect(ok && only(*copy, {40}) && copy->try_accept(40) && only(*copy, {41}) && only(*c, {6}), "framed constraint: after it the answer's header, then the inner constraint; a copy walks alone");
+  auto direct = spec->start();
+  for (const int32_t t : {1, 3, 4}) direct->accept(t);
+  expect(only(*direct, {40}) && !direct->failed(), "framed constraint: an answer without reasoning is constrained from its first token");
+  auto off = spec->start();
+  off->accept(9);
+  expect(off->failed() && !off->failure().empty() && !off->allowed(), "framed constraint: a reply that leaves the headers fails with a reason");
+}
 
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
@@ -2131,7 +2275,8 @@ struct SlowConstraint final : core::TokenConstraint {
   }
   const uint64_t *allowed() override {
     ++rec->calls;
-    std::this_thread::sleep_for(mask_ms);
+    if (slow_masks != 0) std::this_thread::sleep_for(mask_ms);
+    if (slow_masks > 0) --slow_masks;
     return bits.data();
   }
   void accept(int32_t t) override {
@@ -2150,14 +2295,17 @@ struct SlowConstraint final : core::TokenConstraint {
   std::shared_ptr<Record> rec;
   std::array<uint64_t, 1> bits{};
   int wait_left = 0;
+  int slow_masks = -1;  // how many masks take mask_ms, from the first one; -1 = all
 };
 struct SlowSpec final : core::ConstraintSpec {
   std::chrono::milliseconds mask_ms{0}, accept_ms{0};
   int wait_tokens = 0;
+  int slow_masks = -1;
   std::shared_ptr<SlowConstraint::Record> rec = std::make_shared<SlowConstraint::Record>();
   std::unique_ptr<core::TokenConstraint> start() const override {
     auto c = std::make_unique<SlowConstraint>(mask_ms, accept_ms, rec);
     c->wait_left = wait_tokens;
+    c->slow_masks = slow_masks;
     return c;
   }
 };
@@ -2225,14 +2373,25 @@ void test_probe_match() {
   spec.mask_ms = 3ms;
   const core::MatchProbe p = core::probe_match(spec, 64, 5, 2000ms);
   const bool middle = spec.rec->accepted.size() == 5 && std::all_of(spec.rec->accepted.begin(), spec.rec->accepted.end(), [](int32_t t) { return t == 20; });
-  expect(p.masks == 5 && p.median_mask >= 3ms && p.median_mask < 100ms && middle,
-         "match probe: 5 masks of 3 ms, the middle allowed token each step (median " + std::to_string(p.median_mask.count()) + " us)");
+  expect(p.masks == 5 && p.sustained_mask >= 3ms && p.sustained_mask < 100ms && middle,
+         "match probe: 5 masks of 3 ms, the middle allowed token each step (sustained " + std::to_string(p.sustained_mask.count()) + " us)");
   SlowSpec slow;
   slow.mask_ms = 50ms;
   const core::MatchProbe q = core::probe_match(slow, 64, 100, 120ms);
-  expect(q.masks >= 2 && q.masks <= 4 && q.median_mask >= 50ms, "match probe: the walk stops at its time (" + std::to_string(q.masks) + " masks)");
+  expect(q.masks >= 2 && q.masks <= 4 && q.sustained_mask >= 50ms, "match probe: the walk stops at its time (" + std::to_string(q.masks) + " masks)");
   const core::MatchProbe none = core::probe_match(FailingSpec{}, 64, 5, 2000ms);  // no mask: one call, the walk ends
   expect(none.masks == 1, "match probe: a constraint with no mask ends the walk after one call");
+  // a large alternation: only the masks before the text settles on a few branches are slow
+  SlowSpec start_heavy;
+  start_heavy.mask_ms = 30ms;
+  start_heavy.slow_masks = 2;
+  const core::MatchProbe heavy = core::probe_match(start_heavy, 64, 8, 2000ms);
+  expect(heavy.sustained_mask >= 30ms, "match probe: two slow masks before fast ones count (" + std::to_string(heavy.sustained_mask.count()) + " us)");
+  SlowSpec one_off;
+  one_off.mask_ms = 30ms;
+  one_off.slow_masks = 1;
+  const core::MatchProbe outlier = core::probe_match(one_off, 64, 8, 2000ms);
+  expect(outlier.sustained_mask < 30ms, "match probe: one slow mask alone does not count (" + std::to_string(outlier.sustained_mask.count()) + " us)");
 }
 
 // A request whose grammar takes long to match ends with the bound's error after a few tokens; one beside it with a fast
@@ -2445,6 +2604,7 @@ void test_spec_cache() {
   });
   started.get_future().wait();
   const auto other = cache.get("other", Lane::single, good), same = cache.get("slow", Lane::single, good);
+  expect(cache.get("numbers", Lane::limits, good).spec == spec, "spec cache: a schema with number limits compiles beside a slow grammar");
   const bool open = cache.get("schema", Lane::open, good).spec == spec, cached = cache.get("a", Lane::single, good).spec == spec;
   release.set_value();
   slow.join();
@@ -2481,7 +2641,7 @@ void test_grammar_checker() {
   const auto big = c.check("regex", "big"), die = c.check("regex", "die"), then = c.check("regex", "good");
   expect(big.outcome == Outcome::refused && die.outcome == Outcome::refused && then.outcome == Outcome::ok,
          "grammar checker: one past the memory limit or that ends the child is refused, the next is served (" + big.err + ")");
-  // the child's median mask time against Limits::mask (0: not checked)
+  // the child's mask time against Limits::mask (0: not checked)
   GrammarChecker timed({"/bin/sh", "-c", child}, {.compile = 2s, .start = 5s, .mask = 20ms});
   const auto slow_match = timed.check("regex", "slowmatch"), fast_match = timed.check("regex", "fastmatch"), unchecked = c.check("regex", "slowmatch");
   expect(slow_match.outcome == Outcome::refused && slow_match.err.find("takes 50 ms per token") != std::string::npos &&
@@ -4176,6 +4336,38 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   (void)computed;
 }
 
+// The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
+void test_unenforced_schema_rule() {
+  const auto rule = [](const char *text) {
+    json::Value s;
+    return json::parse(text, s) ? text::unenforced_schema_rule(s) : std::string("bad test schema");
+  };
+  int found = 0, total = 0;
+  for (const char *s : {R"({"not":{}})", R"({"if":{},"then":{}})", R"({"if":{},"else":{}})", R"({"allOf":[{},{}]})", R"({"properties":{"a":{"not":{}}}})", R"({"items":{"not":{}}})",
+                        R"({"prefixItems":[{},{"not":{}}]})", R"({"anyOf":[{},{"not":{}}]})", R"({"oneOf":[{"not":{}}]})", R"({"allOf":[{"not":{}}]})", R"({"additionalProperties":{"not":{}}})",
+                        R"({"patternProperties":{"^a":{"not":{}}}})", R"({"propertyNames":{"not":{}}})", R"({"$ref":"#/$defs/x","$defs":{"x":{"not":{}}}})",
+                        R"({"$ref":"#/$defs/a~1b","$defs":{"a/b":{"not":{}}}})", R"({"items":{"$ref":"#/anyThing/1"},"anyThing":[0,{"not":{}}]})", R"({"enum":[1],"not":{}})"})
+    ++total, found += !rule(s).empty();
+  expect(found == total, "schema rules that cannot be enforced are found (" + std::to_string(found) + " / " + std::to_string(total) + ")");
+  std::string wrong;
+  for (const char *s : {"true", "{}", R"({"if":{}})", R"({"then":{}})", R"({"allOf":[{"type":"string"}]})", R"({"properties":{"not":{"type":"string"},"if":{},"then":{}}})", R"({"const":{"not":1}})",
+                        R"({"enum":[{"not":1,"allOf":[1,2]}]})", R"({"type":"string","default":{"not":1}})", R"({"$defs":{"unused":{"not":{}}},"type":"string"})",
+                        R"({"$ref":"#"})", R"({"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"})", R"({"$ref":"#/nowhere/5"})", R"({"$ref":"http://x/y"})",
+                        R"({"type":"string","pattern":"^a$"})"})
+    if (const std::string f = rule(s); !f.empty()) wrong += std::string(" ") + s + " -> " + f;
+  expect(wrong.empty(), "schemas without such a rule are left alone, names and data that look like one included" + wrong);
+  wrong.clear();
+  for (const auto &[text, want] : {std::pair<const char *, bool>{R"({"type":"integer","minimum":1})", true}, {R"({"type":"number","exclusiveMaximum":1.5})", true},
+                                   {R"({"type":["integer","null"],"maximum":3})", true}, {R"({"type":"array","items":{"type":"object","properties":{"n":{"type":"integer","maximum":9}}}})", true},
+                                   {R"({"anyOf":[{"type":"string"},{"type":"integer","minimum":0}]})", true}, {R"({"$ref":"#/$defs/p","$defs":{"p":{"type":"number","minimum":0}}})", true},
+                                   {R"({"type":"integer"})", false}, {R"({"type":"string","minimum":1})", false}, {R"({"type":"object","properties":{"minimum":{"type":"integer"}}})", false},
+                                   {R"({"$defs":{"p":{"type":"number","minimum":0}},"type":"number"})", false}, {R"({"type":"integer","enum":[1,2],"minimum":1})", false}}) {
+    json::Value s;
+    if (!json::parse(text, s) || text::has_number_limits(s) != want) wrong += std::string(" ") + text;
+  }
+  expect(wrong.empty(), "schemas that limit a number are found" + wrong);
+}
+
 // xgrammar (regex, EBNF / Lark grammars, structural tags, the JSON schemas the native grammar refuses): the same walks.
 // Skipped (one line) in a build without it.
 void xgrammar_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, const std::string &label, bool timing) {
@@ -4390,6 +4582,158 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     expect(ss && s_good == 5 && s_bad == 5, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
                                                 std::to_string(s_bad) + "/5 broken markups refused (a JSON-style call and other spacing too)" + (ss ? swhy : " [" + terr + "]"));
   }
+  {  // Muse's tool grammar follows the reply's messages: a header names self, commentary, user or an offered tool
+    json::Value tl;
+    json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"kind":{"type":"string","enum":["a","b"]}},"required":["path","content"],"additionalProperties":false}}},
+                    {"type":"function","function":{"name":"now"}}])", tl);
+    auto P = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
+    auto C = [](const std::string &n, const std::string &b) {
+      return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n" + b + "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string next = "<|eom|><|start|>assistant", self = " to=self<|message|>Plan <atem:invoke name=\"x\"> to=foo." + next,
+                      two = P("path", "a") + P("content", "x < y </b>\n"),
+                      quote = "See\n<atem:function_calls>\n<atem:invoke name=\"demo\">\n" + P("m", "1") + "</atem:invoke>\n</atem:function_calls>\ndone";
+    // the markers are special tokens; this vocabulary has others in their places
+    const int32_t message = tok.token_id("<|im_start|>");
+    const auto mapped = [](std::string x) {
+      for (const auto &[from, to] : {std::pair<std::string, std::string>{"<|message|>", "<|im_start|>"}, {"<|eom|>", "<|vision_start|>"}, {"<|start|>", "<|vision_end|>"}, {"[^ems<]", "[^iv<]"}})  // the last: their first letters
+        for (size_t at; (at = x.find(from)) != std::string::npos;) x.replace(at, from.size(), to);
+      return x;
+    };
+    std::string e;
+    const auto mv = text::XgrammarVocab::build(tok, vocab, {eos}, {message, tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>")}, e);
+    if (!mv) return expect(false, label + ": Muse's markers in the vocabulary [" + e + "]");
+    struct Case { std::string text; bool syntax, strict; };
+    const Case cases[] = {{" to=user<|message|>Hi, to=bash <b>", true, true},
+                          {self + " to=user<|message|>Hi", true, true},
+                          {self + C("write", two), true, true},
+                          {C("now", "") + next + C("write", two), true, true},
+                          {C("write", P("mode", "420") + P("path", "a") + P("kind", "b") + P("content", "c")), true, true},
+                          {C("write", P("path", "a") + P("content", quote) + P("mode", "1")) + next + " to=user<|message|>ok", true, true},
+                          {self + C("bash", ""), false, false},
+                          {C("write.write", two), false, false},
+                          {" to=now<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n", false, false},
+                          {" to=write<|message|>{\"path\": 1}", false, false},
+                          {C("write", P("path", "a") + "oops"), false, false},
+                          {C("write", P("path", "a")), true, false},
+                          {C("write", two + P("mode", "abc")), true, false},
+                          {C("write", two + P("kind", "z")), true, false},
+                          {C("write", two + P("file", "z")), true, false}};
+    int right = 0;
+    std::string why;
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, strict))), -1, e);
+      for (const Case &c : cases) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++right;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(right == 2 * static_cast<int>(std::size(cases)), label + ": Muse tool grammar: " + std::to_string(right) + "/" + std::to_string(2 * std::size(cases)) + " replies judged right" + why + " [" + e + "]");
+    {  // a marker is its token, not the same characters in ordinary ones
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, true, false))), -1, e);
+      std::vector<int32_t> ids = tok.encode(" to=user");
+      const size_t n = ids.size();
+      for (const int32_t t : tok.encode_data(mapped("<|message|>Hi"))) ids.push_back(t);
+      const auto w = spec ? text::walk_xgrammar(*spec, ids) : text::XgrammarWalk{};
+      expect(spec && w.first_rejected == static_cast<int>(n), label + ": Muse, a marker spelled out in ordinary tokens is refused (at " + std::to_string(w.first_rejected) + " of " + std::to_string(n) + ")");
+    }
+    {  // the rules of a string: null among the choices, a length, a pattern tied to both ends (others are not enforced)
+      struct Rule { const char *schema; std::vector<const char *> good, bad; };
+      const Rule rules[] = {{R"({"type":["string","null"],"enum":["red",null]})", {"red", "null"}, {"blue", "", "redd"}},
+                            {R"({"type":"string","maxLength":4})", {"", "a", "a<b>", "\u00e4\u00f6\u00fc\u4e16", "</b>"}, {"abcde", "\u00e4\u00f6\u00fc\u4e16x"}},
+                            {R"({"type":"string","minLength":2,"maxLength":2})", {"DE", "\U0001F600\U0001F600"}, {"D", "DEU", ""}},
+                            {R"({"type":"string","maxLength":5})", {"abcde", "abcdef"}, {}},
+                            {R"({"type":"string","pattern":"^.{1,200}$"})", {"", "x"}, {}},
+                            {R"({"type":"string","maxLength":100000})", {"abc", "see <atem:invoke name=\"x\"> there"}, {}},
+                            {R"({"type":"string","pattern":"^[A-Z]{2}-\\d+$"})", {"AB-1", "XY-2024"}, {"ab-1", "AB-", "AB-1x", "xAB-1"}},
+                            {R"({"type":"string","pattern":"^(?:a|b)\\$$"})", {"a$", "b$"}, {"a", "c$"}},
+                            {R"({"type":"string","pattern":"[0-9]"})", {"room 5", "none"}, {}},
+                            {R"({"type":"string","pattern":"^a|b$"})", {"ax", "xb"}, {}},
+                            {R"({"type":"string","pattern":"^(?=.*x)[a-z]+$"})", {"axb", "ab"}, {}},
+                            {R"({"type":"string","pattern":"^\\bab\\b$"})", {"ab", "cd"}, {}},
+                            {R"({"type":"string","pattern":"^ab\\$"})", {"xab$", "ab$"}, {}}};
+      int good = 0, all = 0;
+      why.clear();
+      for (const Rule &r : rules) {
+        json::Value one;
+        json::parse(std::string(R"([{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"s":)") + r.schema + R"(},"required":["s"]}}}])", one);
+        const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(one, false, true))), -1, e);
+        for (const bool fits : {true, false})
+          for (const char *v : fits ? r.good : r.bad) {
+            const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(C("t", P("s", v))))) : text::XgrammarWalk{};
+            ++all;
+            if (spec && (w.first_rejected < 0 && w.complete) == fits) ++good;
+            else why += std::string(" [") + r.schema + " " + v + "]";
+          }
+      }
+      expect(good == all, label + ": Muse, the rules of a string: " + std::to_string(good) + "/" + std::to_string(all) + " values judged right" + why + " [" + e + "]");
+    }
+    // parallel_tool_calls false: the same messages, and the reply ends with its first call
+    const Case single[] = {{" to=user<|message|>Hi", true, true},
+                           {self + " to=commentary<|message|>I look." + next + C("write", two), true, true},
+                           {C("write", two), true, true},
+                           {C("now", ""), true, true},
+                           {C("now", "") + next + C("write", two), false, false},
+                           {self + C("now", "") + next + C("now", ""), false, false},
+                           {C("now", "") + next + " to=user<|message|>ok", false, false},
+                           {self + C("bash", ""), false, false},
+                           {self + C("write", P("path", "a")), true, false}};
+    int one = 0;
+    why.clear();
+    for (const bool strict : {false, true}) {
+      const auto spec = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->tool_call_grammar(tl, false, strict))), -1, e);
+      for (const Case &c : single) {
+        const auto w = spec ? text::walk_xgrammar(*spec, tok.encode(mapped(c.text))) : text::XgrammarWalk{};
+        if (spec && (w.first_rejected < 0 && w.complete) == (strict ? c.strict : c.syntax)) ++one;
+        else why += std::string(strict ? " [strict " : " [syntax ") + c.text.substr(0, 70) + ": " + std::to_string(w.first_rejected) + "]";
+      }
+    }
+    expect(one == 2 * static_cast<int>(std::size(single)), label + ": Muse tool grammar, one call: " + std::to_string(one) + "/" + std::to_string(2 * std::size(single)) + " replies judged right" + why + " [" + e + "]");
+    // a format beside the tools: reasoning, then the answer in the format, or calls and no answer
+    const std::string answer = " to=user<|message|>";
+    struct Either { std::string text; bool many, one; };  // answers: right only where one is allowed
+    const Either either[] = {{answer + "{\"a\":1}", true, true},
+                             {self + answer + "{\"a\":1}", true, true},
+                             {self + C("write", two), true, true},
+                             {C("now", ""), true, true},
+                             {C("now", "") + next + C("write", two), true, false},
+                             {C("now", "") + next + self + C("write", two), true, false},
+                             {C("now", "") + next + self, false, false},
+                             {answer + "Hi", false, false},
+                             {answer, false, false},
+                             {self + answer + "{\"b\":1}", false, false},
+                             {C("now", "") + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look." + next + C("now", ""), true, true},
+                             {self + " to=commentary<|message|>I look." + next + self + C("write", two), true, true},
+                             {" to=commentary<|message|>I look." + next + answer + "{\"a\":1}", false, false},
+                             {" to=commentary<|message|>I look.", false, false},
+                             {self, false, false}};
+    int kept = 0;
+    why.clear();
+    const auto inner = text::compile_xgrammar_constraint(*mv, K::json_schema, R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", -1, e);
+    for (const auto [many, may_answer] : {std::pair{true, true}, {false, true}, {true, false}, {false, false}}) {  // no answer: tool_choice required
+      const auto reply = text::compile_xgrammar_constraint(*mv, K::structural_tag, mapped(json::dump(text::open_chat_format("muse_glimmer")->calls_or_answer_grammar(tl, many, false, may_answer))), -1, e);
+      if (!inner || !reply) break;
+      const auto spec = text::answer_or_calls_constraint(inner, reply, message, eos);
+      for (const Either &c : either) {
+        auto w = spec->start();
+        bool good = true;
+        for (const int32_t t : tok.encode(mapped(c.text))) {
+          auto twin = w->clone();
+          good = good && twin && core::mask_allows(w->allowed(), t) && twin->try_accept(t);
+          if (!good) break;
+          w->accept(t);
+          const uint64_t *m1 = w->allowed(), *m2 = twin->allowed();
+          for (size_t k = 0; good && k < static_cast<size_t>((vocab + 63) / 64); ++k) good = !m1 == !m2 && (!m1 || m1[k] == m2[k]);
+        }
+        good = good && !w->failed() && core::mask_allows(w->allowed(), eos);
+        if (good == ((many ? c.many : c.one) && (may_answer || c.text.find(answer) == std::string::npos))) ++kept;
+        else why += std::string(many ? " [many " : " [one ") + (may_answer ? "" : "required ") + c.text.substr(0, 70) + "]";
+      }
+    }
+    expect(kept == 4 * static_cast<int>(std::size(either)), label + ": Muse, a format beside tools, or a call required: " + std::to_string(kept) + "/" + std::to_string(4 * std::size(either)) + " replies judged right" + why + " [" + e + "]");
+  }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";
     std::string e1, e2;
@@ -4411,6 +4755,32 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const bool r2 = !text::compile_xgrammar_constraint(*xv, K::grammar, "root ::= (", -1, e2);
     const bool r3 = !text::compile_xgrammar_constraint(*xv, K::structural_tag, "not json", -1, e3);
     expect(r1 && r2 && r3 && !e1.empty() && !e2.empty() && !e3.empty(), label + ": invalid regex / grammar / structural tag -> an error message (" + e1 + " | " + e2 + " | " + e3 + ")");
+  }
+  {  // the limits of a number: every document judged as the schema says (has_number_limits sends these to xgrammar)
+    int judged = 0, bad = 0;
+    std::string why, e;
+    const auto check = [&](const std::string &schema, const std::string &doc, bool valid) {
+      static std::map<std::string, std::shared_ptr<const core::ConstraintSpec>> kept;
+      auto &spec = kept[label + schema];
+      if (!spec) spec = text::compile_xgrammar_constraint(*xv, K::json_schema, schema, -1, e);
+      const auto w = spec ? text::walk_xgrammar(*spec, tok.encode_data(doc)) : text::XgrammarWalk{};
+      ++judged;
+      if ((spec && w.first_rejected < 0 && w.complete) != valid && ++bad <= 6) why += " [" + schema + " " + doc + "]";
+    };
+    for (const auto &[lo, hi] : {std::pair<int, int>{0, 100}, {1, 10}, {-7, 23}, {-120, -8}, {95, 1005}, {5, 5}})
+      for (int v = lo - 130; v <= hi + 130; ++v) {
+        const std::string L = std::to_string(lo), H = std::to_string(hi), d = std::to_string(v);
+        check("{\"type\":\"integer\",\"minimum\":" + L + ",\"maximum\":" + H + "}", d, v >= lo && v <= hi);
+        check("{\"type\":\"integer\",\"minimum\":" + L + "}", d, v >= lo);
+        check("{\"type\":\"integer\",\"exclusiveMaximum\":" + H + "}", d, v < hi);
+      }
+    for (int v = -300; v <= 300; ++v) {  // hundredths
+      char d[16];
+      std::snprintf(d, sizeof d, "%.2f", v / 100.0);
+      if (v != 0) check(R"({"type":"number","minimum":-0.5,"maximum":1.25})", d, v >= -50 && v <= 125);
+      if (v != 0) check(R"({"type":"number","exclusiveMinimum":0,"maximum":1})", d, v > 0 && v <= 100);
+    }
+    expect(bad == 0, label + ": limits of numbers: " + std::to_string(judged - bad) + "/" + std::to_string(judged) + " documents judged right" + why + " [" + e + "]");
   }
   {  // free until </think>, then constrained
     const int32_t think_end = tok.token_id("</think>");
@@ -5082,6 +5452,7 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
   std::vector<xenithium::util::ImageHostMs> host;  // the server's fetch / decode times, in order
+  bool explicit_ids = false;  // NemoChonk-style Tokens::ids: features interleaved with real break / end marker ids
   bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
     if (img.w > 4000) {
       status = 400, err = "too big";
@@ -5089,7 +5460,14 @@ struct FakeMedia final : xenithium::server::MediaHook {
     }
     sizes.push_back({img.w, img.h});
     host.push_back(h);
-    out.base = next, out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
+    out.base = next;
+    if (explicit_ids) {
+      out.ids = {static_cast<int32_t>(next), static_cast<int32_t>(next) + 1, 12, static_cast<int32_t>(next) + 2,
+                 static_cast<int32_t>(next) + 3, 13};
+      out.count = static_cast<int>(out.ids.size());
+    } else {
+      out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
+    }
     out.lease = std::make_shared<int>(0);
     next += 1000;
     return true;
@@ -5172,6 +5550,14 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   std::string rendered, err;
   chat.render(*parsed.get("messages"), nullptr, opt, rendered, err);
   expect(st2 == 200 && last_prompt() == tok.encode(rendered), "server: text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
+}
+
+// An image the store refuses is answered by why: one that never fits is the client's to shrink (400), one the rows
+// cannot hold now is to retry (503). The status follows the store's reason, not its message's wording.
+void test_image_refusal_status() {
+  using xenithium::arch::ImageRefusal;
+  expect(xenithium::serve::image_refusal_status(ImageRefusal::never_fits) == 400, "image refusal: never fits = 400");
+  expect(xenithium::serve::image_refusal_status(ImageRefusal::not_now) == 503, "image refusal: not now = 503");
 }
 
 void test_images(const std::string &tokdir) {
@@ -5375,6 +5761,32 @@ void test_images(const std::string &tokdir) {
     const json::Value *e3e = e3.get("error");
     const std::string *e3m = e3e ? e3e->get_string("message") : nullptr;
     expect(u3 == 400 && e3m && e3m->find("XEN_MEDIA_URLS") != std::string::npos, "server: --media-urls 0 refuses http URLs naming the switch (" + std::to_string(u3) + ")");
+  }
+  {  // explicit Tokens::ids (NemoChonk's [IMG] rows + [IMG_BREAK] / [IMG_END] markers) replace the placeholder in order
+    core::StubEngine stub4(sc);
+    RecEngine rec4(stub4);
+    FakeMedia media4;
+    media4.pad = media.pad;
+    media4.explicit_ids = true;
+    Running r4;
+    start_server(r4, rec4, tok, chat.get(), 0, {}, 2, &media4, kVocab);
+    int st4 = 0;
+    const auto v4 = post(r4.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Look\"}," + img_obj, ",\"prompt_logprobs\":0"), &st4);
+    std::vector<int32_t> g;
+    {
+      std::lock_guard<std::mutex> lk(rec4.mu);
+      if (!rec4.got.empty()) g = rec4.got.back().first;
+    }
+    const std::vector<int32_t> want = {vs, 300000, 300001, 12, 300002, 300003, 13, ve};
+    const bool found = std::search(g.begin(), g.end(), want.begin(), want.end()) != g.end();
+    bool pad_listed = false;
+    if (const json::Value *pl = v4.get_array("prompt_logprobs"))
+      for (const auto &entry : pl->arr)
+        if (entry.is_object())
+          for (const auto &kv : entry.obj) pad_listed |= kv.first == std::to_string(media4.pad);
+    expect(st4 == 200 && found && pad_listed && std::count(g.begin(), g.end(), media4.pad) == 0,
+           "server: explicit Tokens::ids replace the image placeholder in order; prompt_logprobs list the image token (" + std::to_string(st4) +
+               ", found " + std::to_string(found) + ", pad " + std::to_string(pad_listed) + ")");
   }
 }
 
@@ -6732,6 +7144,26 @@ void test_server(const std::string &tokdir) {
   }
   {
     int st = 0;
+    for (const char *s : {R"({"type":"object","properties":{"a":{"type":"integer"}},"if":{"required":["a"]},"then":{"required":["b"]}})", R"({"not":{"type":"string"}})",
+                          R"({"allOf":[{"type":"object"},{"type":"object","required":["b"]}]})"}) {  // rules xgrammar would drop
+      const std::string body = json::dump(post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st));
+      expect(st == 400 && body.find("cannot be enforced") != std::string::npos, std::string("server: a schema rule that cannot be enforced answers 400 (") + std::to_string(st) + ") " + s);
+    }
+    for (const auto &[s, with] : {std::pair<const char *, int>{R"({"type":"integer","minimum":1,"maximum":10})", 200}, {R"({"type":"integer","minimum":10,"maximum":1})", 400}}) {
+      post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":") + s + "}", &st);
+      expect(st == (text::xgrammar_available() ? with : 200), std::string("server: a schema that limits a number answers ") + std::to_string(st) + " " + s);
+    }
+    if (text::xgrammar_available()) {  // a grammar check process that cannot start: the limits are dropped (said once), not a 503 each time
+      core::StubEngine stub_nc(sc);
+      Running nc;
+      start_server(nc, stub_nc, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+                   [](xenithium::server::Config &cfg) { cfg.grammar_check = {"/nonexistent/xenithium-grammar-check"}; });
+      for (int i = 0; i < 2; ++i) {
+        post(nc.base + "/v1/completions", R"({"prompt":"x","max_tokens":4,"guided_json":{"type":"integer","minimum":1,"maximum":10}})", &st);
+        expect(st == 200, "server: number limits with a grammar checker that cannot start: served without them, try " + std::to_string(i + 1) + " (" +
+                              std::to_string(st) + ")");
+      }
+    }
     // regex, grammars, structural tags and the schemas the native grammar refuses (pattern) go to xgrammar: served when it
     // is built in, 400 with the reason otherwise
     const bool xg = text::xgrammar_available();
@@ -6875,6 +7307,14 @@ void test_server(const std::string &tokdir) {
     const std::string *args = fn ? fn->get_string("arguments") : nullptr;
     expect(st == 200 && fn && *fn->get_string("name") == "get_date" && args && !args->empty() && args->front() == '{',
            "server + batch engine: a named tool_choice -> that function, its arguments the guided JSON text, starting at \"{\" (" + (args ? *args : std::string("?")) + ")");
+    // a rule that cannot be enforced in a tool's parameters does not refuse the forced call (the same schema as a format: 400)
+    for (const char *choice : {"\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"get_any\"}}"}) {
+      post(r3.base + "/v1/chat/completions",
+           std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_any\",\"parameters\":"
+                       "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"not\":{\"required\":[\"b\"]}}}}],\"tool_choice\":") + choice + "}",
+           &st);
+      expect(st == (text::xgrammar_available() ? 200 : 400), std::string("server: a forced call of a tool with such a schema rule answers ") + std::to_string(st) + " (" + choice + ")");
+    }
     r3.srv->stop();
     r3.th.join();
     be.stop();
@@ -7100,10 +7540,11 @@ void test_prefix_head() {
   const auto ta = prompt_of(6, 40), tb = prompt_of(7, 40);
   a.insert(a.end(), ta.begin(), ta.end());
   b.insert(b.end(), tb.begin(), tb.end());
-  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs) {
+  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs, int min_rows = 0) {
     FakeModel fm(2, 1024, 1024, kVocab);  // one prefill call per prompt, as the real model's 4096-row chunks give
     fm.snap_cap = 16;
     fm.align = 8;
+    fm.min_rows = min_rows, fm.inside = min_rows > 0;
     core::BatchConfig bc;
     bc.eos_ids = {0};
     bc.log_interval_s = 0;
@@ -7143,6 +7584,11 @@ void test_prefix_head() {
                                        " tokens), from nothing without it (" + std::to_string(h_off) + ")");
   expect(on.size() == 2 && off.size() == 2 && on == off && on[0] == alone_a[0] && on[1] == alone_b[0],
          "prefix head: outputs are the same with and without the mark and as each prompt alone");
+  std::vector<std::vector<int32_t>> least;  // calls of 16 rows or more, the reply cut taken inside a call
+  uint64_t h_least = 0;
+  int e_least = 0;
+  expect(run(true, {a, b}, least, h_least, e_least, 16) && e_least == 0 && h_least >= 40 && least == on,
+         "prefix head: with a least call size too (" + std::to_string(h_least) + " tokens continued)");
 }
 
 // Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
@@ -7379,6 +7825,8 @@ struct PcRun {
 struct PcPolicy {
   bool last = false, reserve = false;
   bool fork = false;  // prefix_fork_unshared, on a fake whose forks share the pages below the snapshot
+  int min_rows = 0;     // StepModel::prefill_min_rows
+  bool inside = false;  // StepModel::snap_inside
 };
 
 PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, bool sampled, int turns = 6, int extra = 0, int sessions = 3, int align = 1, bool live = false,
@@ -7390,6 +7838,7 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   fm.depth = depth;
   fm.snap_cap = snap_cap;
   fm.fork_shares = pol.fork;
+  fm.min_rows = pol.min_rows, fm.inside = pol.inside;
   core::BatchConfig bc;
   bc.eos_ids = {0};
   bc.log_interval_s = 0;
@@ -7500,6 +7949,13 @@ void test_prefix_cache() {
       {"3 slots, tight pool, forks reserve unshared pages", 3, 64, 0, 64, false, 6, 0, false, 8, false, {false, false, true}},
       {"3 slots, tight pool, forks reserve unshared pages, drafter", 3, 64, 3, 64, false, 6, 0, false, 8, false, {false, false, true}},
       {"3 slots, long outputs on a tight pool, forks reserve unshared pages, all switches", 3, 100, 0, 6, false, 3, 150, true, 8, false, {true, true, true}},
+      // one route for every call size: snapshots at multiples of 4 / 8 under 16-row calls of 4 rows or more, cuts inside calls
+      {"3 slots, multiples of 4, calls of 4+ rows, cuts inside calls, drafter", 3, 0, 3, 64, false, 6, 0, false, 4, false, {true, true, false, 4, true}},
+      {"3 slots, multiples of 8, calls of 4+ rows, cuts inside calls, store of 4, drafter", 3, 0, 3, 4, false, 6, 0, false, 8, false, {true, true, false, 4, true}},
+      {"3 slots, multiples of 4, calls of 4+ rows, cuts end calls", 3, 0, 0, 64, false, 6, 0, false, 4, false, {true, true, false, 4, false}},
+      {"3 slots, multiples of 4, calls of 8+ rows, cuts inside calls, drafter", 3, 0, 3, 64, false, 6, 0, false, 4, false, {true, true, false, 8, true}},
+      {"3 slots, multiples of 4, calls of 8+ rows, cuts end calls", 3, 0, 0, 64, false, 6, 0, false, 4, false, {true, true, false, 8, false}},
+      {"3 slots, multiples of 4, calls of 4+ rows, long outputs on a tight pool, drafter", 3, 100, 3, 64, false, 3, 150, true, 4, false, {true, true, false, 4, true}},
       {"2 slots, fixed KV, plain", 2, 0, 0, 64, false},
       {"2 slots, fixed KV, plain, live resumes", 2, 0, 0, 64, false, 6, 0, false, 1, true},
       {"2 slots, fixed KV, drafter", 2, 0, 3, 64, false},
@@ -8006,6 +8462,89 @@ void test_prefix_policy() {
     expect(sum(off.hit) < sum(off.ideal_al), tag + "today's policy re-prefills tokens a never-evicted history holds (" + std::to_string(sum(off.hit)) + " of " +
                                                   std::to_string(sum(off.ideal_al)) + " continued)");
     expect(on.hit == on.ideal_al, tag + "mark at the last call start + slot reserve: every turn continues from its furthest aligned snapshot");
+  }
+}
+
+// The snapshot store at served sizes: eight parked agent sessions of 100K-400K tokens taking turns (a few hundred new
+// tokens each), sub-agents that share a 30K prefix, 4,096-row calls and a store of 48. Finer alignment must continue
+// further, take about one snapshot per turn and lose no prefix a coarser store kept.
+struct StoreRun {
+  uint64_t computed = 0, cold = 0, forks = 0, held = 0;
+  int64_t worst = 0;  // the most rows one agent turn computed
+  int saves = 0, errors = 0;
+  bool ok = true;
+  std::map<uint64_t, std::vector<int32_t>> toks;
+};
+
+StoreRun store_run(int align, int min_rows) {
+  constexpr int kChunk = 4096, kAgents = 7, kTurns = 24;
+  StoreRun res;
+  FakeModel fm(8, 1 << 19, kChunk, kVocab);
+  fm.rows_max = 8;  // (the engine takes no more slots than a step has rows)
+  fm.align = align, fm.min_rows = min_rows, fm.inside = true;
+  fm.depth = 3, fm.snap_cap = 48, fm.live_ok = false;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_mark_last = bc.prefix_slot_reserve = true;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  const std::vector<int32_t> gen{5, 6, 7};
+  std::vector<std::vector<int32_t>> agent;
+  for (int s = 0; s < kAgents; ++s) agent.push_back(prompt_of(40 + s, 100000 + 50000 * s + 311 * s));
+  const auto sub = prompt_of(77, 30000);
+  uint64_t id = 0;
+  auto ask = [&](std::vector<int32_t> p) {
+    const auto mark = static_cast<int32_t>(p.size());
+    p.insert(p.end(), gen.begin(), gen.end());
+    core::SamplingParams sp;
+    sp.temperature = 0, sp.ignore_eos = true, sp.max_tokens = 4, sp.prefix_mark = mark;
+    const auto st = e.stats();
+    e.submit(++id, p, sp);
+    res.ok = res.ok && c.wait(id, 60);
+    const auto s2 = e.stats();
+    const auto rows = static_cast<int64_t>((s2.prefix_queries - st.prefix_queries) - (s2.prefix_hits - st.prefix_hits));
+    res.computed += static_cast<uint64_t>(rows);
+    res.cold += s2.prefix_hits == st.prefix_hits;
+    return rows;
+  };
+  for (int t = 0; t < kTurns && res.ok; ++t) {
+    for (int s = 0; s < kAgents && res.ok; ++s) {
+      auto &p = agent[static_cast<size_t>(s)];
+      const int64_t rows = ask(p);
+      if (t > 0) res.worst = std::max(res.worst, rows);
+      const auto add = prompt_of(3000 + 31 * s + t, 300 + (s * 577 + t * 331) % 1400);  // the reply rendered back + new input
+      p.insert(p.end(), add.begin(), add.end());
+    }
+    auto q = sub;
+    const auto own = prompt_of(9000 + t, 500 + 137 * (t % 9));
+    q.insert(q.end(), own.begin(), own.end());
+    ask(q);
+  }
+  e.stop();
+  const auto st = e.stats();
+  res.forks = st.prefix_forks, res.held = st.prefix_snapshots;
+  res.saves = fm.saves, res.errors = fm.errors, res.toks = c.toks;
+  return res;
+}
+
+void test_resume_align_store() {
+  const StoreRun coarse = store_run(4096, 0);
+  expect(coarse.ok && coarse.errors == 0, "snapshot store, snapshots at multiples of 4,096: no model misuse");
+  std::printf("snapshot store (7 agents of 100K-400K, sub-agents on a 30K prefix, 24 rounds, store of 48):\n");
+  auto row = [](int al, const StoreRun &r) {
+    std::printf("  align %4d: %8llu rows computed, %2llu cold, an agent's worst turn %6lld rows, %4d snapshots taken (%.2f per request), %2llu held\n", al,
+                static_cast<unsigned long long>(r.computed), static_cast<unsigned long long>(r.cold), static_cast<long long>(r.worst), r.saves, r.saves / 192.0,
+                static_cast<unsigned long long>(r.held));
+  };
+  row(4096, coarse);
+  for (const int al : {2048, 1024, 512, 256, 64}) {
+    const StoreRun f = store_run(al, 128);
+    row(al, f);
+    expect(f.ok && f.errors == 0 && f.toks == coarse.toks, "snapshot store, multiples of " + std::to_string(al) + ": the same replies, no model misuse");
+    expect(f.computed < coarse.computed && f.cold <= coarse.cold && f.worst <= coarse.worst && f.held <= 48,
+           "snapshot store, multiples of " + std::to_string(al) + ": fewer rows, no more cold prefills, no worse turn than at 4,096");
   }
 }
 
@@ -9404,6 +9943,7 @@ int main() {
   test_sampler_fast();
   test_batch_engine();
   test_cands();
+  test_unenforced_schema_rule();
   test_masked_cands();
   test_masked_trees();
   test_constraint_failure();
@@ -9418,7 +9958,9 @@ int main() {
   test_waiting_constraint_not_copied();
   test_grammar_draft_pick();
   test_constraint_note();
+  test_framed_constraint();
   test_cand_fallback();
+  test_cand_fallback_logprobs();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();
   test_masked_trees();
@@ -9426,6 +9968,7 @@ int main() {
   test_jump_forward();
   test_grammar_draft_pick();
   test_cand_fallback();
+  test_cand_fallback_logprobs();
   g_mask_sel = false;
   test_tree_spec();
   test_early_events();
@@ -9436,6 +9979,7 @@ int main() {
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
+  test_resume_align_store();
   test_prefix_head();
   test_prefix_head_two_chats();
   test_prefill_fit();
@@ -9447,6 +9991,7 @@ int main() {
   test_prefix_mark(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
+  test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
   test_responses(dir);

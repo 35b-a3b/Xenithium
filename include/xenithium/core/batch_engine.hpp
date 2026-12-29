@@ -328,7 +328,7 @@ class StepModel {
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
   // is not in its KV pages: the recurrent states, a drafter's rings) and a request may continue another's sequence:
   //   snap_save(slot): the slot's state at its position, right after a prefill call, into the store: an id, or -1 when
-  //     the store is full (the engine frees one and asks again);
+  //     the store is full (the engine frees one and asks again), or -2 when this state is none to continue from;
   //   snap_restore(slot, id): the slot back at the snapshot's position. Its KV pages below that position must be the ones
   //     the snapshot was taken over (the same slot, no write below it since);
   //   snap_fork(dst, src, id): slot dst gets a copy of slot src's KV pages below the snapshot's position (dst reserved
@@ -363,9 +363,14 @@ class StepModel {
   // rows compute every row as a cold prefill does (qwen35: 64): the engine sizes a
   // continued prompt's calls so (pf_call_rows, pc_cut)
   virtual int snap_align() const { return 1; }
+  // > 0: a prefill call computes every row as a cold prefill does whatever its size, down to this many rows. A
+  // continuation then needs only this many rows after it, and no call of a longer prompt is smaller: a chunk that would
+  // leave fewer behind gives some of its rows up, and a cut that would end a shorter call is not taken. 0 = snap_align's
+  // own rule. A multiple of snap_align, or a divisor of it that snap_align holds a whole number of times.
+  virtual int prefill_min_rows() const { return 0; }
   // A budgeted prefill may need larger batches than the snapshot granularity.
   // A stricter override must be a multiple of snap_align and fit twice in a chunk.
-  virtual int prefill_budget_align() const { return snap_align(); }
+  virtual int prefill_budget_align() const { return std::max(snap_align(), prefill_min_rows()); }
   // YaRN per request. Tier t holds positions < rope_tier_limit(t), ascending (the last = the
   // capacity); a fresh sequence runs in the tier set_rope_tier names (after begin, before its first prefill). One tier =
   // one factor for every request.
@@ -824,6 +829,7 @@ class BatchEngine final : public Engine {
   void pc_free_snaps(int slot);     // every snapshot of the slot
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
+  int64_t pc_tail_rows() const;        // the prompt rows a continuation needs after it (prefill_min_rows, else snap_align)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
   int64_t pc_head(const Req &r) const;  // where r's prefill is cut for the shared head's snapshot (-1: nowhere)
   bool wants_draft_cands(const Req &r) const;  // r's grammar walks its drafts with the drafter's candidates
@@ -837,6 +843,7 @@ class BatchEngine final : public Engine {
   PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
   Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
+  bool pc_free_balanced(int current);  // the same with StepModel::prefill_min_rows
   size_t pc_victim(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)

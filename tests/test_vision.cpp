@@ -875,8 +875,9 @@ void store_cases(const std::string &model_dir) {
   m::VisionInput in;
   std::string err;
   CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, in, err), "%s", err.c_str());
-  const auto lease = store.add(std::move(in), err);
-  CHECK(lease != nullptr, "store add: %s", err.c_str());
+  xenithium::arch::ImageAddError add_err;
+  const auto lease = store.add(std::move(in), add_err);
+  CHECK(lease != nullptr, "store add: %s", add_err.message.c_str());
   if (!lease) return;
   const int n = lease->tokens;
   std::vector<int32_t> toks(static_cast<size_t>(n)), mapped(static_cast<size_t>(n));
@@ -885,7 +886,7 @@ void store_cases(const std::string &model_dir) {
   {  // the store's counters: one image added and encoded, its hash timed; the same content again is a hit
     m::VisionInput again;
     CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, again, err), "%s", err.c_str());
-    const auto lease2 = store.add(std::move(again), err, {.decode_ms = 2.5});
+    const auto lease2 = store.add(std::move(again), add_err, {.decode_ms = 2.5});
     const auto s = store.stats();
     CHECK(lease2 && lease2->base == lease->base, "the same image again gets the same ids");
     CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
@@ -899,7 +900,7 @@ void store_cases(const std::string &model_dir) {
       for (size_t i = 0; i < o.rgb.size(); ++i) o.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(shift)) % 251);
       m::VisionInput oin;
       CHECK(m::preprocess(vc, o, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, oin, err), "%s", err.c_str());
-      return store.add(std::move(oin), err);
+      return store.add(std::move(oin), add_err);
     };
     auto ids_of = [](const xenithium::arch::VisionStore::Lease &l) {
       std::vector<int32_t> ids(static_cast<size_t>(l.tokens));
@@ -908,7 +909,7 @@ void store_cases(const std::string &model_dir) {
     };
     const uint64_t encoded0 = store.stats().encoded;
     const auto ahead = other_image(1), dropped = other_image(2);
-    CHECK(ahead && dropped, "store add: %s", err.c_str());
+    CHECK(ahead && dropped, "store add: %s", add_err.message.c_str());
     if (!ahead || !dropped) return;
     std::vector<int32_t> ids = ids_of(*ahead), out(ids.size());
     CHECK(store.encode_ahead(ids.data(), static_cast<int>(ids.size())), "an image not encoded yet is taken for the encode ahead");
@@ -1047,8 +1048,9 @@ void concurrent_cases(const std::string &model_dir) {
     std::vector<int32_t> prompt;
     for (const auto &in : ins) {
       m::VisionInput copy = in;
-      leases.push_back(store.add(std::move(copy), err));
-      CHECK(leases.back() != nullptr, "store add: %s", err.c_str());
+      xenithium::arch::ImageAddError add_err;
+      leases.push_back(store.add(std::move(copy), add_err));
+      CHECK(leases.back() != nullptr, "store add: %s", add_err.message.c_str());
       if (!leases.back()) return;
       for (int t = 0; t < leases.back()->tokens; ++t) prompt.push_back(static_cast<int32_t>(leases.back()->base + t));
     }

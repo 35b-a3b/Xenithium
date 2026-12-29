@@ -9,6 +9,8 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/step_model.hpp"
+#include "xenithium/arch/nemochonk/vision_device.hpp"
+#include "xenithium/arch/nemochonk/vision_serve.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
@@ -17,14 +19,24 @@ namespace xenithium::arch::nemochonk {
 
 namespace {
 
+// With image input on: while others decode, an image encode runs in parts of about this long (or of one decode step
+// when that is longer, BatchEngine::prefill_part_budget_ms), the part qwen38 uses on two cards.
+constexpr double kImageEncodePartMs = 12;
+
 class NemoChonkBackend final : public serve::Backend {
  public:
   NemoChonkBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : loader_(l0::Loader::open()),
         ranks_(serve::cards_for(loader_, o.tp, o.card, "nemochonk", false, true)),
         fab_(loader_, ranks_, util::env_flag("XEN_DEC_PROFILE")),  // event times cost host time: only for a profile
-        model_(loader_, fab_, cfg.dir(), make_opts(o)),
+        vis_plan_(pixtral_plan(o, cfg, static_cast<int>(ranks_.size()))),
+        model_(loader_, fab_, cfg.dir(), make_opts(o, vis_plan_)),
         adapter_(model_) {
+    if (vis_plan_.on) {
+      vis_ = load_pixtral(fab_, o, vis_plan_, model_.config().vocab);
+      model_.set_vision(vis_.get());
+      hook_ = make_pixtral_hook(*vis_);
+    }
     const auto &st = model_.load_stats();
     std::fprintf(stderr,
                  "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld, kv=%s, drafter=%s, experts=%lld/%lld hot\n",
@@ -42,8 +54,9 @@ class NemoChonkBackend final : public serve::Backend {
   }
 
   core::StepModel &step_model() override { return adapter_; }
+  server::MediaHook *media() override { return hook_.get(); }
   int64_t vocab() const override { return model_.config().vocab; }
-  double prefill_part_ms() const override { return 0; }
+  double prefill_part_ms() const override { return hook_ ? kImageEncodePartMs : 0; }
 
   void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) override {
     if (!warmup) return;
@@ -61,7 +74,7 @@ class NemoChonkBackend final : public serve::Backend {
   std::string drafter() const override { return model_.has_mtp() ? "mtp" : "none"; }
 
  private:
-  static ModelOptions make_opts(const serve::Options &o) {
+  static ModelOptions make_opts(const serve::Options &o, const PixtralPlan &vp) {
     ModelOptions mo;
     mo.slots = std::clamp(o.slots, 1, 16);
     mo.context = o.context > 0 ? std::min<int64_t>(o.context, 1048576) : 131072;
@@ -76,7 +89,7 @@ class NemoChonkBackend final : public serve::Backend {
     mo.mtp = (o.drafter != 0);
     mo.mtp_depth = o.mtp_depth > 0 ? std::clamp(o.mtp_depth, 1, 3) : 3;
     mo.hot_experts = o.hot;
-    mo.reserve_gib = o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75;
+    mo.reserve_gib = (o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75) + vp.max_gib();
     mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
     return mo;
   }
@@ -84,8 +97,11 @@ class NemoChonkBackend final : public serve::Backend {
   l0::Loader loader_;
   std::vector<size_t> ranks_;
   Fabric fab_;
+  PixtralPlan vis_plan_;
   Model model_;
   StepModelAdapter adapter_;
+  std::unique_ptr<NemoVisionStore> vis_;  // --vision 1: destroyed before the model and the fabric
+  std::unique_ptr<server::MediaHook> hook_;
 };
 
 }  // namespace

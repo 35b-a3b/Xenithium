@@ -80,7 +80,9 @@ with, not the engine's name for the family, so several differ from the architect
 A `model_type` no module serves is refused at load with the value it read:
 `<dir>: no architecture module serves model_type '<value>'`. [Supported
 models](../README.md#supported-models) names the architecture of every checkpoint Xenithium is tested with, and the
-table under [Getting a model](#getting-a-model) the folder name each one's preset expects.
+table under [Getting a model](#getting-a-model) the folder name each one's preset expects. Adding a model the engine
+does not serve yet: [CONTRIBUTING.md](../CONTRIBUTING.md#new-models) and the
+[adding-a-model](../skills/adding-a-model/SKILL.md) skill.
 
 ## Getting a model
 

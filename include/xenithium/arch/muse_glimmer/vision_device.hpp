@@ -21,10 +21,13 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <sycl/sycl.hpp>
 
+#include "xenithium/arch/common/encode_times.hpp"
+#include "xenithium/arch/common/image_store.hpp"
 #include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/kernels/encoder/vit.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -34,6 +37,8 @@ namespace xenithium::arch::muse_glimmer {
 
 // The projection is [6656, 4096]: out_hidden_size (6144) is the *merged* width, not the final embedding width.
 inline constexpr int kMuseVisionProjectionOut = 6656;
+// A patch row holds temporal x patch x patch RGB values (muse_pack_patches).
+inline constexpr int kRgbChannels = 3;
 
 using kBf16 = kernels::vit_bf16;  // sycl::ext::oneapi::bfloat16
 
@@ -73,6 +78,10 @@ struct MuseVisionInput {
   int height = 0, width = 0;
   bool video = false;
   std::vector<uint16_t> patches;  // bf16 [frames * gh * gw][patch_dim], raster order (NOT Qwen's merge order)
+  int patches_n() const { return gh * gw * frames; }
+  int tokens(int merge) const { return patches_n() / (merge * merge); }
+  // model::content_hash of the patches and grid: the same pixels at the same size give the same key.
+  [[nodiscard]] uint64_t content_key() const;
 };
 
 // ---- The tower (weights + scratch on the fabric, one image encoded on card 0) --------------------------------
@@ -83,6 +92,9 @@ struct MuseVisionTowerOptions {
 
 class MuseVisionTower {
  public:
+  using Input = MuseVisionInput;
+  using Config = MuseVisionConfig;
+
   MuseVisionTower(Fabric &fab, const model::Checkpoint &ck, const MuseVisionConfig &vc, int max_patches,
                   MuseVisionTowerOptions opts = {});
   MuseVisionTower(const MuseVisionTower &) = delete;
@@ -94,16 +106,27 @@ class MuseVisionTower {
                          const MuseVisionTowerOptions &opts = {});
   size_t bytes(int c) const;
   int max_patches() const { return max_patches_; }
+  size_t values_per_patch() const { return static_cast<size_t>(vc_.temporal) * vc_.patch * vc_.patch * kRgbChannels; }
   int out_dim() const { return out_proj_; }
 
   // Encode one image/video temporal patch in parts. `dst` is a device buffer [R][out_proj=6656] bf16 on every card; the
   // tower writes card 0's copy and broadcasts it to the other cards' pools. encode_begin only records the work (`in`
   // stays valid until the end); encode_advance runs about budget_ms of it in whole units (the upload and patch
   // embedding, each block, the merge and projection), at least one, <= 0 = the rest; true once written. Between parts
-  // the cards are idle: the engine runs its steps there.
-  void encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst);
+  // the cards are idle: the engine runs its steps there. One encode at a time (can_begin: none under way); tag names
+  // it in take_finished(), with its wall time over its parts (on card 0; the copies to the other cards are not split
+  // out).
+  [[nodiscard]] bool can_begin(int /*patches*/) const { return !job_; }
+  void encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst, uint64_t tag = 0);
   [[nodiscard]] bool encode_advance(double budget_ms);
+  struct Finished {
+    uint64_t tag = 0;
+    EncodeTimes times{};
+  };
+  [[nodiscard]] std::vector<Finished> take_finished() { return std::exchange(finished_, {}); }
   void encode_drop();
+  [[nodiscard]] bool encoding() const { return job_ != nullptr; }
+  [[nodiscard]] int encodes_under_way() const { return job_ ? 1 : 0; }
 
  private:
   struct Card;
@@ -125,78 +148,11 @@ class MuseVisionTower {
   std::vector<float> host_pos_;  // f32 [pos_height][pos_width][hidden] for the host muse_grid_embed
   std::vector<std::unique_ptr<Card>> cards_;
   std::unique_ptr<Job> job_;  // the encode under way
+  std::vector<Finished> finished_;  // ended since the last take_finished()
   std::vector<void *> owned_;
 };
 
-// ---- The store (virtual image ids, pool rows, leases, prepare) ------------------------------------------------
-
-class MuseVisionStore {
- public:
-  MuseVisionStore(Fabric &fab, std::unique_ptr<MuseVisionTower> tower, const MuseVisionConfig &vc, int64_t vocab,
-                  int64_t rows);
-  MuseVisionStore(const MuseVisionStore &) = delete;
-  MuseVisionStore &operator=(const MuseVisionStore &) = delete;
-  ~MuseVisionStore();
-
-  static size_t pool_bytes(const MuseVisionConfig &vc, int64_t rows, int out_dim) {
-    return static_cast<size_t>(rows) * static_cast<size_t>(out_dim) * 2 + 4096;
-  }
-
-  struct Lease {
-    int64_t base = 0;
-    int tokens = 0;
-    MuseVisionStore *store = nullptr;
-    uint64_t key = 0;
-    ~Lease();
-  };
-
-  // Any thread. The image under its content hash: one already held keeps its ids and rows (a chat sends its images again
-  // every turn). nullptr + err when the pool cannot hold it now.
-  std::shared_ptr<Lease> add(MuseVisionInput &&in, std::string &err);
-  // Engine thread, as arch::VisionStore's: the encodes ahead of the prefill calls, in parts between other streams' steps;
-  // prepare() maps the ids and encodes what is still missing.
-  bool encode_ahead(const int32_t *tokens, int m);
-  [[nodiscard]] bool encode_advance(double budget_ms);
-  void encode_drop();
-  void prepare(const int32_t *tokens, int m, int32_t *out);
-  int32_t image_token() const { return vc_.image_token; }
-  int32_t video_token() const { return vc_.video_token; }
-  int32_t pad_token(int64_t id) const;
-  int64_t vocab() const { return vocab_; }
-  const void *pool(int c) const { return pool_.at(static_cast<size_t>(c)); }
-  int cards() const { return static_cast<int>(pool_.size()); }
-  int64_t rows() const { return rows_; }
-  const MuseVisionConfig &config() const { return vc_; }
-  int64_t max_pixels = 0;
-
- private:
-  struct Entry {
-    int64_t base = 0, row = -1;
-    int tokens = 0;
-    bool video = false;
-    int refs = 0;
-    bool encoded = false;
-    uint64_t used = 0;
-    std::unique_ptr<MuseVisionInput> input;
-  };
-  int64_t alloc_rows(int tokens) const;  // first fit between the held images; -1 = no room (the caller evicts)
-  void collect_unencoded(const int32_t *tokens, int m);
-  uint64_t key_of(int64_t id) const;  // the image a virtual id names (mu_ held); 0 = none
-  void release(uint64_t key);
-  std::vector<void *> rows_of(int64_t row) const;
-
-  Fabric &fab_;
-  std::unique_ptr<MuseVisionTower> tower_;
-  MuseVisionConfig vc_;
-  int64_t vocab_ = 0, rows_ = 0;
-  std::vector<void *> pool_;
-  mutable std::mutex mu_;
-  std::vector<uint64_t> queue_;  // engine thread: images to encode, in order, each holding a reference
-  uint64_t in_tower_ = 0;        // engine thread: the one under way (it holds its reference too); 0 = none
-  std::unordered_map<uint64_t, Entry> by_key_;
-  std::map<int64_t, uint64_t> by_base_;
-  int64_t next_base_ = 0;
-  uint64_t tick_ = 0;
-};
+// The image rows of this tower's images (arch/common/image_store.hpp).
+using MuseVisionStore = ImageStore<MuseVisionTower>;
 
 }  // namespace xenithium::arch::muse_glimmer

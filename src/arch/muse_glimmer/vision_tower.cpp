@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/vision.hpp"
 
 namespace xenithium::arch::muse_glimmer {
 
@@ -106,6 +107,8 @@ struct MuseVisionTower::Job {
   MusePermute perm[2];  // 0: window, 1: full
   int prev_perm = -1;
   int next = -1;
+  uint64_t tag = 0;   // the store's name for it (take_finished)
+  EncodeTimes times{};  // its wall time over its parts so far
 };
 
 size_t MuseVisionTower::bytes_on(const MuseVisionConfig &vc, int max_patches, int cards, int c,
@@ -292,7 +295,9 @@ void MuseVisionTower::alloc_scratch() {
   for (size_t c = 0; c < cards_.size(); ++c) wait(static_cast<int>(c));
 }
 
-void MuseVisionTower::encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst) {
+uint64_t MuseVisionInput::content_key() const { return model::content_hash(patches, gh, gw, video); }
+
+void MuseVisionTower::encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
   if (job_) throw std::logic_error("muse vision tower: an encode is under way");
   if (dst.size() != fab_.size()) throw std::invalid_argument("muse vision tower: rows on " + std::to_string(dst.size()) + " cards, the fabric has " +
                                                              std::to_string(fab_.size()));
@@ -302,6 +307,8 @@ void MuseVisionTower::encode_begin(const MuseVisionInput &in, const std::vector<
     throw std::invalid_argument("muse vision tower: an image does not fit the tower's scratch");
   job_ = std::make_unique<Job>();
   job_->in = &in, job_->dst = dst, job_->slots = slots, job_->merged = slots / (vc_.merge * vc_.merge);
+  job_->tag = tag;
+  job_->times.cards = 1;
 }
 
 bool MuseVisionTower::encode_advance(double budget_ms) {
@@ -309,12 +316,16 @@ bool MuseVisionTower::encode_advance(double budget_ms) {
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
   Job &j = *job_;
+  ++j.times.parts;
+  const auto part_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
   for (double unit_ms = 0;;) {
     const auto u0 = Clock::now();
     if (j.next < 0) embed_part(j);
     else if (j.next < vc_.layers) block_part(j);
     else merge_part(j);
     if (++j.next > vc_.layers) {
+      j.times.total_ms += part_ms();
+      finished_.push_back({.tag = j.tag, .times = j.times});
       job_.reset();
       return true;
     }
@@ -322,7 +333,10 @@ bool MuseVisionTower::encode_advance(double budget_ms) {
     wait(0);  // a part ends with the card idle, and the unit's time says whether another fits
     const auto now = Clock::now();
     unit_ms = std::chrono::duration<double, std::milli>(now - u0).count();
-    if (std::chrono::duration<double, std::milli>(now - t0).count() + unit_ms > budget_ms) return false;
+    if (std::chrono::duration<double, std::milli>(now - t0).count() + unit_ms > budget_ms) {
+      j.times.total_ms += part_ms();
+      return false;
+    }
   }
 }
 

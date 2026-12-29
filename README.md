@@ -224,7 +224,7 @@ Dense attention scales quadratically with context length by reading the entire K
 
 | Model Name | Architecture | GPU Cards | Checkpoint (`~/models/...`) | Drafter (`~/models/...`) |
 | :--- | :---: | :---: | :--- | :--- |
-| **Qwen3.8 Flash-Next** | `qwen38` | 4 / 2 / 1 | [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
+| **Qwen3.8 Flash-Next** | `qwen38` | 4 / 2 / 1 | [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `self` *(the checkpoint's own MTP layer)*<br>[`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
 | **Qwen3.8-27B (Swift-1.5)** | `qwen35` | 2 / 1 | [`ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound/tree/main) | [`tencent/Qwen3.8-27B-DSpine-b16`](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)<br>[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)<br>[`Launch80/Qwen3.8-27B-DFlash2-Int4`](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | **Qwen3.8-27B (AutoRound)** | `qwen35` | 2 / 1 | [`dbirks/Qwen3.8-27B-W4A16-AutoRound`](https://huggingface.co/dbirks/Qwen3.8-27B-W4A16-AutoRound)<br>*(LoRA adapter: [muni501/hermes-r32](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora))* | Same drafters as Swift-1.5 |
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
@@ -243,7 +243,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
 - **Qwen4-35B-A3B** *(the Flash-Next network at hidden 2048, 256 experts top-8)*: two drafters. Its own MTP layer (`XEN_MTP=self`), or the DFlash 2 block drafter [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`XEN_DRAFTER_MODEL`, on by default; 8-token blocks, which the engine runs as 8-row segments on its own). The DFlash 2 drafter was trained against the NVFP4 build of this network, so its acceptance on other quantisations is not verified here. Every expert stays in VRAM on two cards; the published FP8 checkpoint loads as it is (W8A16 experts, the quality reference).
-- **Mistral 5 NemoChonk Nano 95B-A7B** *(MoE, 512 experts top-10, recurrent GDP layers + sparse attention)*: two or four cards; MTP drafter of depth 3, step graphs, prefix cache, up to 1M tokens of context (fewer slots, or some experts in host RAM). Preset: `models/presets/nemochonk-nano-95b-a7b.env` (four cards: `XEN_TP=4`).
+- **Mistral 5 NemoChonk Nano 95B-A7B** *(MoE, 512 experts top-10, recurrent GDP layers + sparse attention)*: two or four cards; MTP drafter of depth 3, step graphs, prefix cache, Pixtral image input (PNG / JPEG), up to 1M tokens of context (fewer slots, or some experts in host RAM). Preset: `models/presets/nemochonk-nano-95b-a7b.env` (four cards: `XEN_TP=4`).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 
@@ -469,6 +469,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | 🧠 [Muse-Glimmer-1.5-30B](docs/muse-glimmer.md) | GPTQ int4 recipe, vision + DFlash 2 setup, and measured benchmarks |
+| 🧪 [CPU Kernels](docs/cpu-kernels.md) | Host references for the Muse-Glimmer attention / W4A16 kernels and the other kernel families |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |
@@ -479,6 +480,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
 | 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers and how a release is made |
+| 🤝 [Contributing](CONTRIBUTING.md) | Rules for pull requests, and the skill each kind of change must follow (new models, kernels, settings, docs) |
 
 ---
 

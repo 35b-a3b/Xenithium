@@ -4,6 +4,7 @@
 // parser: the reasoning + tool-call parsers of a non-streaming response (parser_*.cpp).
 // tests/data/chat_golden*.json hold the cases of every rule; comments say why a rule exists, the goldens say that it
 // holds.
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <iterator>
@@ -218,7 +219,9 @@ Value other_parameter(const Value &props, const Value &schema, ToolArgs parser) 
 // grammar that also fixes where the optional ones go makes a model that wrote a later one first leave the earlier one
 // out, or call again to add it. An optional one may repeat (the last value counts). Null: the schema has rules this
 // form does not hold (minProperties, not, ...).
-Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
+// `form` writes one parameter: form.one(name, its schema, the tool's schema), form.other(properties, additionalProperties).
+template <class Form>
+Value ordered_parameters(const Value &schema, const Form &form) {
   const std::string *type = schema.get_string("type");
   const Value *props = schema.get_object("properties"), *req = schema.get_array("required");
   if (!type || *type != "object" || !props || !refs_in_defs(schema)) return Value();
@@ -235,10 +238,10 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   Value optional = Value::array();
   for (const auto &kv : props->obj) {
     if (kv.first.empty() || kv.first.find_first_of("<>\n") != std::string::npos) return Value();
-    if (!is_required(kv.first)) optional.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+    if (!is_required(kv.first)) optional.push(form.one(kv.first, kv.second, schema));
   }
   if (const Value *more = schema.get("additionalProperties"); more && !(more->is_bool() && !more->b)) {
-    Value other = other_parameter(*props, *more, parser);
+    Value other = form.other(*props, *more);
     if (!other.is_object()) return Value();
     optional.push(std::move(other));
   }
@@ -251,7 +254,7 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   if (any_optional.is_object()) list.push(any_optional);
   for (const auto &kv : props->obj) {
     if (!is_required(kv.first)) continue;
-    list.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+    list.push(form.one(kv.first, kv.second, schema));
     if (any_optional.is_object()) list.push(any_optional);
   }
   if (list.arr.empty()) {  // no parameters
@@ -332,15 +335,22 @@ bool schema_variants(const Value &schema, const Value &root, int depth, std::vec
   return out.size() <= kMost;
 }
 
-// The parameters of a strict call to a tool: one form per variant of its schema. Null: as qwen_xml_parameters.
-Value strict_parameters(const Value &schema, ToolArgs parser) {
+struct QwenXmlForm {
+  ToolArgs parser;
+  Value one(const std::string &name, const Value &schema, const Value &tool_schema) const { return qwen_xml_parameter(name, schema, tool_schema, parser); }
+  Value other(const Value &props, const Value &schema) const { return other_parameter(props, schema, parser); }
+};
+
+// The parameters of a strict call to a tool: one form per variant of its schema. Null: as ordered_parameters.
+template <class Form>
+Value strict_parameters(const Value &schema, const Form &form) {
   std::vector<Value> variants;
   if (!schema_variants(schema, schema, 0, variants)) return Value();
   Value forms = Value::array();
   for (const Value &v : variants) {
-    Value form = qwen_xml_parameters(v, parser);
-    if (!form.is_object()) return Value();
-    forms.push(std::move(form));
+    Value params = ordered_parameters(v, form);
+    if (!params.is_object()) return Value();
+    forms.push(std::move(params));
   }
   return forms.arr.size() == 1 ? forms.arr[0] : elements("or", std::move(forms));
 }
@@ -353,7 +363,7 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
     const Value schema = text::tool_arguments_schema(t);
-    Value content = strict_parameters(schema, parser);
+    Value content = strict_parameters(schema, QwenXmlForm{parser});
     const bool by_parameter = content.is_object();
     if (!by_parameter) {
       content = typed("json_schema");
@@ -380,6 +390,204 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
   Value out = Value::object();
   out.set("type", Value::string("structural_tag"));
   out.set("format", std::move(fmt));
+  return out;
+}
+
+// ---- Muse: a reply is messages, " to=RECIPIENT<|message|>BODY<|eom|>" and then "<|start|>assistant" before each next
+// one. A call is a message to the tool. The grammar holds every header to self, commentary, user or an offered tool, and
+// the body of a tool's message to a call of that tool; the other bodies are free, markup quoted in them included.
+Value constant(std::string text) {
+  Value v = typed("const_string");
+  v.set("value", Value::string(std::move(text)));
+  return v;
+}
+Value marker(const char *token) {  // the special token itself, never its spelling in ordinary ones
+  Value v = typed("token");
+  v.set("token", Value::string(token));
+  return v;
+}
+Value sequence_of(std::vector<Value> parts) {
+  Value list = Value::array();
+  for (Value &p : parts) list.push(std::move(p));
+  return elements("sequence", std::move(list));
+}
+Value any_of(std::vector<Value> forms) {
+  if (forms.size() == 1) return std::move(forms[0]);
+  Value list = Value::array();
+  for (Value &f : forms) list.push(std::move(f));
+  return elements("or", std::move(list));
+}
+Value star(Value content) {
+  Value v = typed("star");
+  v.set("content", std::move(content));
+  return v;
+}
+Value pattern(const char *regex) {
+  Value v = typed("regex");
+  v.set("pattern", Value::string(regex));
+  return v;
+}
+Value tag_of(std::string begin, Value content, std::string end) {
+  Value v = typed("tag");
+  v.set("begin", Value::string(std::move(begin)));
+  v.set("content", std::move(content));
+  v.set("end", Value::string(std::move(end)));
+  return v;
+}
+
+std::string muse_attribute(std::string_view s) {  // the template's esc_attr
+  std::string out;
+  for (const char c : s)
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '\r': case '\n': out += ' '; break;
+      default: out += c;
+    }
+  return out;
+}
+
+// `begin`, `name` when that is a format of its own, a raw value, the parameter's end. The value ends at its first closing
+// tag, or, once it has quoted the markup ("<atem:"), at any (as in the parser): never past the message.
+Value muse_raw_parameter(const std::string &begin, const Value &name) {
+  const std::string end = "</atem:parameter>\n";
+  Value plain = typed("any_text"), excludes = Value::array(), forms = Value::array();
+  excludes.push(Value::string("<atem:"));
+  plain.set("excludes", std::move(excludes));
+  // text without "<ate" and "</ate", the first "<atem:", then text without "<|e", "<|m", "<|s" (the message's end, the
+  // next header). Alternatives on one level: nested ones, or a repeated "<+", cost 100 ms a mask instead of 0.01.
+  Value quoting = pattern("([^<]|<<|<[^a/<]|<a[^t<]|<at[^e<]|</[^a<]|</a[^t<]|</at[^e<])*<atem:([^<]|<<|<[^|<]|<\\|[^ems<])*");
+  for (Value *value : {&plain, &quoting}) {
+    Value content = name.is_object() ? sequence_of({name, std::move(*value)}) : std::move(*value);
+    forms.push(tag_of(begin, std::move(content), end));
+  }
+  return elements("or", std::move(forms));
+}
+
+// `pattern` for a whole value, or empty when it is not enforced: JSON Schema finds a pattern anywhere in the text, the
+// grammar matches all of it, so only one tied to both ends; and only syntax that means the same in both.
+// A pattern is taken up to kWholePatternMostBytes; a count above kWholePatternMostCount ("{65}") compiles for a second and
+// more.
+constexpr size_t kWholePatternLeastBytes = 3, kWholePatternMostBytes = 256;  // "^.$" is the shortest tied to both ends
+constexpr int kWholePatternMostCount = 64;
+std::string whole_value_pattern(const std::string &p) {
+  if (p.size() < kWholePatternLeastBytes || p.size() > kWholePatternMostBytes || p.front() != '^' || p.back() != '$') return {};
+  int depth = 0;
+  bool set = false;
+  for (size_t i = 1; i + 1 < p.size(); ++i) {
+    const char c = p[i];
+    if (c < 0x20 || c > 0x7e) return {};
+    if (c == '\\') {
+      if (++i + 1 >= p.size()) return {};  // the last "$" is a character
+      if (std::isalnum(static_cast<unsigned char>(p[i])) && !std::strchr("dDwWsSnrt", p[i])) return {};
+    } else if (set) {
+      set = c != ']';
+    } else if (c == '[') {
+      set = true;
+    } else if (c == '(') {
+      if (p[i + 1] == '?' && p[i + 2] != ':') return {};
+      ++depth;
+    } else if (c == ')') {
+      --depth;
+    } else if (c == '{') {  // a high count compiles for a second and more
+      int count = 0;
+      for (; i + 1 < p.size() && p[i] != '}'; ++i) {
+        count = std::isdigit(static_cast<unsigned char>(p[i])) ? count * 10 + (p[i] - '0') : 0;
+        if (count > kWholePatternMostCount) return {};
+      }
+    } else if (c == '^' || c == '$' || (c == '|' && depth == 0)) {  // "^a|b$" is not tied to both ends
+      return {};
+    }
+  }
+  return depth == 0 && !set ? p : std::string();
+}
+
+// A string's `pattern`, or its length up to kMuseMostEnforcedChars characters (codes): near a higher limit each token's
+// mask took 15 to 30 ms on two B70 cards. Null: no rule on the text, or one that is not enforced.
+constexpr int kMuseMostEnforcedChars = 4;
+Value muse_limited_text(const Value &schema) {
+  if (const std::string *p = schema.get_string("pattern")) {
+    const std::string whole = whole_value_pattern(*p);
+    return whole.empty() ? Value() : pattern(whole.c_str());
+  }
+  const Value *most = schema.get("maxLength"), *least = schema.get("minLength");
+  if (!most || !most->is_int() || most->num < 0 || most->num > kMuseMostEnforcedChars) return Value();
+  const int to = static_cast<int>(most->num), from = least && least->is_int() && least->num > 0 && least->num <= to ? static_cast<int>(least->num) : 0;
+  return pattern(("[\\s\\S]{" + std::to_string(from) + "," + std::to_string(to) + "}").c_str());
+}
+
+struct MuseForm {
+  Value one(const std::string &name, const Value &schema, const Value &tool_schema) const {
+    const std::string begin = "<atem:parameter name=\"" + muse_attribute(name) + "\">";
+    if (const Value *en = schema.get_array("enum"); en && !en->arr.empty() && std::ranges::all_of(en->arr, [](const Value &x) { return x.is_string() || x.is_null(); })) {
+      Value any = Value::array();
+      for (const Value &x : en->arr) any.push(constant(begin + (x.is_null() ? "null" : x.str) + "</atem:parameter>\n"));
+      return any.arr.size() == 1 ? any.arr[0] : elements("or", std::move(any));
+    }
+    const std::vector<std::string> types = schema_types(&schema);
+    if (!schema.get("$ref") && std::ranges::find(types, "string") != types.end()) {
+      if (types.size() == 1)
+        if (Value text = muse_limited_text(schema); text.is_object()) return tag_of(begin, std::move(text), "</atem:parameter>\n");
+      return muse_raw_parameter(begin, Value());
+    }
+    Value typed_schema = schema, value = typed("json_schema");
+    for (const char *defs : {"$defs", "definitions"})
+      if (const Value *d = tool_schema.get(defs)) typed_schema.set(defs, *d);
+    value.set("json_schema", std::move(typed_schema));
+    return tag_of(begin, std::move(value), "</atem:parameter>\n");
+  }
+  Value any(const std::string &name_pattern) const { return muse_raw_parameter("<atem:parameter name=\"", pattern(name_pattern.c_str())); }
+  Value other(const Value &props, const Value &) const {
+    std::vector<std::string> names;
+    for (const auto &kv : props.obj) {
+      if (std::ranges::any_of(kv.first, [](char c) { return static_cast<unsigned char>(c) >= 0x80 || c == '"' || c == '&' || c == '\''; })) return Value();
+      names.push_back(kv.first);
+    }
+    return any(other_names(names) + "\">");  // its type stays the parser's
+  }
+};
+
+// The reply: (message or call, <|eom|><|start|>assistant)* and then a message or a call. parallel_calls false: calls only at
+// the end, so it ends with its first one.
+// to_answer: reasoning and then calls (more of it between them), or the header of the answer to the user, where this
+// grammar ends; no answer after calls. Commentary only where a call follows: before the answer it would be content outside
+// the format, and without it a model that announces its calls answers instead, or calls the wrong tool.
+// calls: as to_answer, without the answer.
+enum class MuseReply { free, to_answer, calls };
+Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, MuseReply reply) {
+  std::vector<Value> calls;
+  for (const Value &t : tools.arr) {
+    const Value *f = t.get_object("function");
+    const std::string *name = f ? f->get_string("name") : nullptr;
+    if (!name || name->empty() || name->find_first_of("<\r\n") != std::string::npos) return Value();  // a tool the headers could not name
+    Value params;
+    if (strict) params = strict_parameters(text::tool_arguments_schema(t), MuseForm{});
+    if (!params.is_object()) params = star(MuseForm{}.any("[^\"<>\\n]+\">"));
+    calls.push_back(sequence_of({constant(" to=" + *name), marker("<|message|>"),
+                                 tag_of("<atem:function_calls>\n<atem:invoke name=\"" + muse_attribute(*name) + "\">\n", std::move(params), "</atem:invoke>\n</atem:function_calls>")}));
+  }
+  if (calls.empty()) return Value();
+  const Value call = any_of(std::move(calls)), next = sequence_of({marker("<|eom|>"), marker("<|start|>"), constant("assistant")});
+  Value body = typed("any_text"), excludes = Value::array();
+  for (const char *m : {"<|eom|>", "<|start|>"}) excludes.push(Value::string(m));
+  body.set("excludes", std::move(excludes));
+  const auto message = [&](const char *to) { return sequence_of({constant(std::string(" to=") + to), marker("<|message|>"), body}); };
+  Value out = typed("structural_tag");
+  if (reply != MuseReply::free) {
+    const Value thoughts = star(sequence_of({message("self"), next}));
+    Value told = typed("optional");
+    told.set("content", sequence_of({message("commentary"), next, thoughts}));
+    const Value more = parallel_calls ? star(sequence_of({next, thoughts, call})) : constant("");
+    std::vector<Value> ends = {sequence_of({std::move(told), call, more})};
+    if (reply == MuseReply::to_answer) ends.push_back(sequence_of({constant(" to=user"), marker("<|message|>")}));
+    out.set("format", sequence_of({thoughts, any_of(std::move(ends))}));
+  } else {
+    const Value said = any_of({message("self"), message("commentary"), message("user")}), either = any_of({said, call});
+    out.set("format", sequence_of({star(sequence_of({parallel_calls ? either : said, next})), either}));
+  }
   return out;
 }
 
@@ -424,7 +632,18 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    if (tpl_ == ChatTemplate::muse_glimmer) return muse_tool_grammar(tools, parallel_calls, strict, MuseReply::free);
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
+  }
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
+    return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, answer ? MuseReply::to_answer : MuseReply::calls) : Value();
+  }
+  // Muse writes its reasoning and its answer as messages to `self` and to `user` (the generation prompt opens the first
+  // header; a later message brings its whole header)
+  std::optional<MessageHeaders> message_headers() const override {
+    if (tpl_ != ChatTemplate::muse_glimmer) return std::nullopt;
+    return MessageHeaders{.think = " to=self<|message|>", .answer = " to=user<|message|>", .end = "<|eom|>",
+                          .next = "<|start|>assistant to=user<|message|>", .prompt_tail = "<|start|>assistant", .answer_marker = "<|message|>"};
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
@@ -763,11 +982,34 @@ class MistralV15Chat final : public text::ChatFormat {
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err,
+                            {.keep_developer = false, .images = opt.images, .join_tool_parts = false}))
+      return false;
     out.clear();
     auto push_sp = [&](std::string s) { out.push_back({std::move(s), true}); };
     auto push_data = [&](std::string s) {
       if (!s.empty()) out.push_back({std::move(s), false});
+    };
+    // NemoChonk's image placeholder is [IMG], a special token; text parts stay data so a client's text cannot become one.
+    // Content parts render in order with no separator, as in mistral-common's v15 encoder. A single trailing image
+    // after text is moved first for user and tool messages (force_img_first / the v15 template's render_content).
+    auto push_content = [&](const Message &m, bool image_first) {
+      const bool any_media = std::any_of(m.image.begin(), m.image.end(), [](uint8_t x) { return x != 0; });
+      if (!any_media) {
+        push_data(m.joined("\n"));
+        return;
+      }
+      std::vector<size_t> order(m.parts.size());
+      for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+      const size_t images = static_cast<size_t>(std::count(m.image.begin(), m.image.end(), 1));
+      if (image_first && images == 1 && !m.parts.empty() && static_cast<size_t>(m.image.size()) == m.parts.size() &&
+          m.image.back() == 1 &&
+          std::none_of(m.image.begin(), m.image.end() - 1, [](uint8_t x) { return x != 0; }))
+        std::rotate(order.begin(), order.end() - 1, order.end());
+      for (const size_t k : order) {
+        if (k < m.image.size() && m.image[k] == 1) push_sp("[IMG]");
+        else push_data(m.parts[k]);
+      }
     };
     push_sp("<s>");
     std::string effort = "high";
@@ -798,7 +1040,7 @@ class MistralV15Chat final : public text::ChatFormat {
           first_user = false;
         }
         push_sp("[INST]");
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/true);
         push_sp("[/INST]");
       } else if (m.role == "assistant") {
         if (m.reasoning && m.reasoning->is_string() && !m.reasoning->str.empty()) {
@@ -806,7 +1048,7 @@ class MistralV15Chat final : public text::ChatFormat {
           push_data(m.reasoning->str);
           push_sp("[/THINK]");
         }
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/false);
         for (const auto &c : m.calls) {
           push_sp("[TOOL_CALLS]");
           push_data(c.name);
@@ -816,7 +1058,7 @@ class MistralV15Chat final : public text::ChatFormat {
         push_sp("</s>");
       } else if (m.role == "tool") {
         push_sp("[TOOL_RESULTS]");
-        push_data(m.joined("\n"));
+        push_content(m, /*image_first=*/true);
         push_sp("[/TOOL_RESULTS]");
       }
     }
@@ -930,6 +1172,10 @@ class JinjaChat final : public text::ChatFormat {
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return base_->tool_call_grammar(tools, parallel_calls, strict);
   }
+  Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
+    return base_->calls_or_answer_grammar(tools, parallel_calls, strict, answer);
+  }
+  std::optional<MessageHeaders> message_headers() const override { return base_->message_headers(); }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;

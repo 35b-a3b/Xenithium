@@ -279,6 +279,23 @@ void muse_cases() {
   recovery_case(*fmt, "muse/tool_example", true, &tools, " to=user<|message|>" + call, want_of("", call, {}));
   recovery_case(*fmt, "muse/legacy", true, &tools, "plan" + call, want_of("plan\n", "", {{"shell", args}}));
   recovery_case(*fmt, "muse/truncated", true, &tools, plan + "<|start|>assistant to=she", want_of("Check.", "", {}));
+  // an invented namespace on a plain tool (the template's examples are all `tool.function`) calls the tool itself
+  const auto namespaced_call = [&](const std::string &name) {
+    return "<|start|>assistant to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n"
+           "<atem:parameter name=\"cmd\">echo assistant to=self</atem:parameter>\n"
+           "<atem:parameter name=\"n\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+  };
+  for (const std::string invented : {"shell.shell", "functions.shell"})
+    recovery_case(*fmt, "muse/namespace_" + invented, true, &tools, plan + namespaced_call(invented),
+                  want_of("Check.", "", {{"shell", args}}));
+  // a name the request does not offer at all stays as the model wrote it (no schema types its arguments)
+  recovery_case(*fmt, "muse/namespace_unknown", true, &tools, plan + namespaced_call("tools.grep"),
+                want_of("Check.", "", {{"tools.grep", R"({"cmd": "echo assistant to=self", "n": "3"})"}}));
+  {  // a reply without message headers resolves the invented namespace too
+    std::string legacy = call;
+    legacy.replace(legacy.find("\"shell\""), 7, "\"shell.shell\"");
+    recovery_case(*fmt, "muse/namespace_legacy", true, &tools, "plan" + legacy, want_of("plan\n", "", {{"shell", args}}));
+  }
 
   recovery_case(*fmt, "muse/cutoff", true, &tools, " to=self", want_of("", "", {}));
   recovery_case(*fmt, "muse/no_tools", true, nullptr, shell + "<|eom|>" + answer, want_of("", "Done.", {}));
@@ -286,6 +303,90 @@ void muse_cases() {
                 shell.substr(0, shell.find("</atem:invoke>")) + "<|eom|>" + answer, want_of("", "Done.", {}));
   recovery_case(*fmt, "muse/continued", true, nullptr, plan + "<|start|>assistant" + plan + answer,
                 want_of("Check.\nCheck.", "Done.", {}));
+
+  // A value that holds the call markup itself (a file about it) is one value, and its text is kept as written.
+  json::Value files;
+  check(json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"}}}}},
+                       {"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}}])",
+                    files), "Muse file tools");
+  const auto param = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
+  const auto invoke = [](const std::string &n, const std::string &body) {
+    return "<atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n" + body + "</atem:invoke>\n</atem:function_calls>";
+  };
+  const auto write_of = [](const std::string &content, bool mode) {
+    json::Value a = json::Value::object();
+    a.set("path", json::Value::string("a.md"));
+    a.set("content", json::Value::string(content));
+    if (mode) a.set("mode", json::Value::integer(420));
+    return json::dump(a, json::Style::python);
+  };
+  const std::string to_write = "<|start|>assistant to=write<|message|>", eot = "<|eot|>";
+  const std::pair<const char *, std::string> texts[] = {
+      {"newline", "\nline\nnext\n"},
+      {"qwen_markup", "<tool_call>\n<function=x>\n<parameter=k>\n1\n</parameter>\n</function>\n</tool_call>\n<parameter name=\"x\">1</parameter>"},
+      {"tags_in_prose", "Open with `<atem:invoke name=\"demo\">`, close `</atem:parameter>` and `</atem:invoke>`."},
+      {"example", "Use:\n" + invoke("demo", param("message", "hi") + param("n", "1")) + "\nThat is all.\n"},
+      {"example_last", "Use:\n" + invoke("demo", param("message", "hi"))},
+      {"two_examples", invoke("demo", param("a", "1")) + "\n\nor\n" + invoke("shell", param("cmd", "ls")) + "\n"},
+  };
+  for (const auto &[name, text] : texts) {
+    const std::string head = param("path", "a.md") + param("content", text);
+    const std::string n = std::string("muse/quoted_") + name;
+    recovery_case(*fmt, n, true, &files, plan + to_write + invoke("write", head) + eot, want_of("Check.", "", {{"write", write_of(text, false)}}));
+    recovery_case(*fmt, n + "_then_more", true, &files,
+                  plan + to_write + invoke("write", head + param("mode", "420")) + "<|eom|>" + "<|start|>assistant to=shell<|message|>" +
+                      invoke("shell", param("cmd", "ls")) + eot,
+                  want_of("Check.", "", {{"write", write_of(text, true)}, {"shell", R"({"cmd": "ls"})"}}));
+  }
+  recovery_case(*fmt, "muse/two_calls_in_one_message", true, &files,
+                to_write + invoke("shell", param("cmd", "a")) + "\n" + invoke("shell", param("cmd", "b")) + eot,
+                want_of("", "", {{"shell", R"({"cmd": "a"})"}, {"shell", R"({"cmd": "b"})"}}));
+  // a value that quotes the markup, then a second call under an invented namespace: that call still ends the value
+  recovery_case(*fmt, "muse/quoted_value_then_namespaced_call", true, &files,
+                to_write + invoke("write", param("path", "a.md") + param("content", "Use:\n" + invoke("demo", param("m", "1")))) + "\n" +
+                    invoke("shell.shell", param("cmd", "ls")) + eot,
+                want_of("", "", {{"write", write_of("Use:\n" + invoke("demo", param("m", "1")), false)}, {"shell", R"({"cmd": "ls"})"}}));
+  {  // the same before a call to a namespace tool's function (`fs.ls`): an offered name, so it ends the value too
+    json::Value with_ns;
+    check(json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}},
+                          {"type":"namespace","name":"fs","tools":[{"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"dir":{"type":"string"}}}}}]}])",
+                      with_ns), "Muse namespace tools");
+    recovery_case(*fmt, "muse/quoted_value_then_namespace_tool", true, &with_ns,
+                  to_write + invoke("write", param("path", "a.md") + param("content", "Use:\n" + invoke("demo", param("m", "1")))) + "\n" +
+                      invoke("fs.ls", param("dir", "src")) + eot,
+                  want_of("", "", {{"write", write_of("Use:\n" + invoke("demo", param("m", "1")), false)}, {"fs.ls", R"({"dir": "src"})"}}));
+  }
+  json::Value level;
+  check(json::parse(R"([{"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"level":{"type":"string","enum":["low","high"]},"n":{"type":"integer"}}}}}])", level), "Muse enum tool");
+  recovery_case(*fmt, "muse/typed_value_on_its_own_line", true, &level,
+                "<|start|>assistant to=set<|message|>" + invoke("set", param("level", "\nlow\n") + param("n", "\n3\n")) + eot,
+                want_of("", "", {{"set", R"({"level": "low", "n": 3})"}}));
+  recovery_case(*fmt, "muse/last_value_never_closed", true, &level,
+                "<|start|>assistant to=set<|message|>" + invoke("set", param("n", "3") + "<atem:parameter name=\"level\">low\n") + eot,
+                want_of("", "", {{"set", R"({"n": 3})"}}));
+  recovery_case(*fmt, "muse/invented_parameter_after_markup", true, &level,
+                "<|start|>assistant to=set<|message|>" + invoke("set", param("text", "see <atem:x> and " + invoke("demo", param("m", "1") + param("k", "2")) + ".") + param("mode", "w")) + eot,
+                want_of("", "", {{"set", json::dump([&] {
+                                    json::Value v = json::Value::object();
+                                    v.set("text", json::Value::string("see <atem:x> and " + invoke("demo", param("m", "1") + param("k", "2")) + "."));
+                                    v.set("mode", json::Value::string("w"));
+                                    return v;
+                                  }(), json::Style::python)}}));
+  recovery_case(*fmt, "muse/one_line_on_its_own", true, &level,
+                "<|start|>assistant to=set<|message|>" + invoke("set", param("a", "\nOslo\n") + param("b", "\nx\ny\n") + param("c", "z\n")) + eot,
+                want_of("", "", {{"set", R"({"a": "Oslo", "b": "\nx\ny\n", "c": "z\n"})"}}));
+  recovery_case(*fmt, "muse/no_parameters", true, &files, to_write + invoke("shell", "") + eot, want_of("", "", {{"shell", "{}"}}));
+  recovery_case(*fmt, "muse/escaped_name", true, &files, to_write + invoke("shell", param("a&quot;b&amp;lt;", "1")) + eot,
+                want_of("", "", {{"shell", R"({"a\"b&lt;": "1"})"}}));
+  {  // cut off by the token limit right after a quoted example: not a call
+    auto p = fmt->parser(true, &files);
+    std::vector<text::Delta> out;
+    p->feed(to_write + "<atem:function_calls>\n<atem:invoke name=\"write\">\n" + param("path", "a.md") + "<atem:parameter name=\"content\">Use:\n" +
+                invoke("demo", param("message", "hi")), out);
+    p->cut();
+    p->finish(out);
+    check(out.empty() && p->tool_calls() == 0, "Muse: a call cut off after a quoted example is dropped");
+  }
 
   auto parser = fmt->parser(true, &tools);
   std::vector<text::Delta> d;
@@ -835,6 +936,64 @@ int main(int argc, char **argv) {
     check(mf->render(msgs, &tools, opt, rendered, rerr) &&
               rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
           "mistral_v15: multi-turn assistant tool_calls + tool result render");
+
+    // Image parts render as NemoChonk's [IMG] marker in its own special segment (message text stays data), concatenated
+    // without separators as in mistral-common's v15 encoder. A quoted [IMG] in user text is never a marker.
+    json::Value imgs;
+    json::parse(R"([{"role":"user","content":[{"type":"text","text":"Compare"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"now"}]}])", imgs);
+    text::ChatOptions iopt;
+    iopt.images = true;
+    std::vector<text::PromptSegment> segs;
+    std::string jerr, joined;
+    const bool iok = mf->render_segments(imgs, nullptr, iopt, segs, jerr);
+    for (const auto &s : segs) joined += s.text;
+    int markers = 0, literal_markers = 0;
+    for (const auto &s : segs) {
+      if (s.text == "[IMG]" && s.special) ++markers;
+      if (!s.special && s.text.find("[IMG]") != std::string::npos) ++literal_markers;
+    }
+    const std::string want =
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Compare[IMG]now[/INST]";
+    check(iok && joined == want && markers == 1 && literal_markers == 0, "mistral_v15: image part renders [IMG] as a special token (markers " +
+                                                                              std::to_string(markers) + "): " + joined);
+
+    // A single trailing image after text is placed first for user and tool messages (mistral-common v15).
+    json::Value trailing;
+    json::parse(R"([{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"a"}}]}])", trailing);
+    std::string trrender, trerr;
+    check(mf->render(trailing, nullptr, iopt, trrender, trerr) &&
+              trrender.find("[INST][IMG]Describe[/INST]") != std::string::npos,
+          "mistral_v15: a trailing user image renders before its text");
+
+    json::Value quoted;
+    json::parse(R"([{"role":"user","content":"say [IMG] literally"}])", quoted);
+    std::string qtext, qerr;
+    std::vector<text::PromptSegment> qsegs;
+    bool qmark = false;
+    const bool qok = mf->render_segments(quoted, nullptr, iopt, qsegs, qerr);
+    for (const auto &s : qsegs) {
+      qtext += s.text;
+      qmark |= s.special && s.text.find("[IMG]") != std::string::npos;
+    }
+    check(qok && qmark == false && qtext.find("[INST]say [IMG] literally[/INST]") != std::string::npos,
+          "mistral_v15: a literal [IMG] in message text stays data, not a marker");
+
+    json::Value timg;
+    json::parse(R"([
+      {"role":"user","content":"hi"},
+      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"x\"}"}}]},
+      {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"after"}]}
+    ])",
+                timg);
+    std::string trender, terr;
+    check(mf->render(timg, nullptr, iopt, trender, terr) &&
+              trender.find("[TOOL_RESULTS]before[IMG]after[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: tool result keeps text and image parts in order");
+    json::Value ttrail;
+    json::parse(R"([{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"result"},{"type":"image_url","image_url":{"url":"a"}}]}])", ttrail);
+    check(mf->render(ttrail, nullptr, iopt, trender, terr) &&
+              trender.find("[TOOL_RESULTS][IMG]result[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: a trailing tool result image renders before its text");
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "

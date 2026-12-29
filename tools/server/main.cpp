@@ -5,8 +5,7 @@
 // (text:open_chat_format) and its serving backend (serve:open_backend: loads the model, owns it, warms it up). The
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and
 // EOS ids).
-#include <execinfo.h>
-#include <unistd.h>
+#include <sys/prctl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +39,7 @@
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/crash_report.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
@@ -80,29 +80,6 @@ std::vector<std::string> g_start_env;
 
 void on_signal(int) {
   if (g_server) g_server->stop();
-}
-
-// A crash (segfault, abort, bus error, illegal instruction, FP trap) says so in the log with a backtrace before the
-// process dies, instead of only an exit status in the launcher. Async-signal-safe calls only (write, backtrace*), then
-// the default action re-raised (core dump / status 128 + N as before). SIGKILL cannot be caught: the host-RAM watchdog
-// below warns before the kernel's OOM killer sends it.
-void on_fatal(int sig) {
-  char msg[160];
-  const char *name = sig == SIGSEGV ? "SIGSEGV (segmentation fault)" : sig == SIGABRT ? "SIGABRT (abort)" : sig == SIGBUS ? "SIGBUS (bus error)"
-                     : sig == SIGILL ? "SIGILL (illegal instruction)" : sig == SIGFPE ? "SIGFPE (arithmetic trap)" : "fatal signal";
-  const int n = std::snprintf(msg, sizeof msg, "\nserver: crashed on %s (signal %d, exit status %d); backtrace:\n", name, sig, 128 + sig);
-  if (n > 0) (void)!write(STDERR_FILENO, msg, static_cast<size_t>(n));
-  void *frames[64];
-  const int depth = backtrace(frames, 64);
-  backtrace_symbols_fd(frames, depth, STDERR_FILENO);
-  std::signal(sig, SIG_DFL);
-  std::raise(sig);
-}
-
-void install_crash_handlers() {
-  void *warm[1];
-  (void)backtrace(warm, 1);  // loads libgcc now: the first backtrace may allocate, not allowed inside the handler
-  for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE}) std::signal(sig, on_fatal);
 }
 
 // Host RAM watchdog: every 5 s; when MemAvailable falls under util:host_mem_low's floor it logs this process's RSS and
@@ -425,25 +402,18 @@ int server_main(int argc, char **argv) {
   return 0;
 }
 
-// An exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or --lm-head int4
-// on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
-// unwinding: catching it in main hung in the destructors of the half-built devices and threads.
+// A crash or an exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or
+// --lm-head int4 on a directory without lm_head.qweight; an error in the step loop) ends the server with its cause and
+// the stack in the log: util/crash_report.hpp. An exception exits 1 without unwinding: catching it in main hung in the
+// destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
+  // The settings bridge re-starts this program through /proc/self/exe (options.cpp apply_environment), which leaves
+  // the process named "exe" in the kernel's comm: keep the full name, so the launcher's adoption, pgrep and top go
+  // on seeing xenithium-server however the server was brought up (tools/launch/proc.cpp names by argv[0] as well).
+  prctl(PR_SET_NAME, "xenithium-server", 0, 0, 0);
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
-  install_crash_handlers();
-  std::set_terminate([] {
-    if (const std::exception_ptr e = std::current_exception()) {
-      try {
-        std::rethrow_exception(e);
-      } catch (const std::exception &x) {
-        std::fprintf(stderr, "server: %s\n", x.what());
-      } catch (...) {
-        std::fprintf(stderr, "server: unknown exception\n");
-      }
-    }
-    std::_Exit(1);
-  });
+  xenithium::util::install_crash_report("server");
   return server_main(argc, argv);
 }
