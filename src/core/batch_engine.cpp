@@ -1001,8 +1001,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (empty) {
       cn = 0;
       m_.logits(rows, logits_);
-      if (rows > N) prepare_all();
-      else std::fill(prepared.begin(), prepared.end(), 0);
+      if (rows > N) {
+        prepare_all();
+      } else {  // nothing was prepared from full rows: neither the draws nor the logprobs' half
+        std::fill(prepared.begin(), prepared.end(), 0);
+        std::fill(lp_ready.begin(), lp_ready.end(), 0);
+      }
     }
   }
   std::vector<int32_t> next(static_cast<size_t>(rows));

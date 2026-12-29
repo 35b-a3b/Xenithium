@@ -1555,6 +1555,7 @@ struct Collect final : core::EventSink {
   std::map<uint64_t, core::Finish> fin;
   std::map<uint64_t, bool> stop_tok;
   std::map<uint64_t, int> lps;
+  std::map<uint64_t, std::vector<core::TokenLogprob>> lp;
   std::map<uint64_t, std::vector<int32_t>> cached;  // each event's cached_tokens report (>= 0)
   void on_events(const core::Event *e, size_t n) override {
     std::lock_guard<std::mutex> lk(mu);
@@ -1563,6 +1564,7 @@ struct Collect final : core::EventSink {
       auto &t = toks[e[i].id];
       t.insert(t.end(), e[i].tokens, e[i].tokens + e[i].n);
       lps[e[i].id] += static_cast<int>(e[i].logprobs.size());
+      lp[e[i].id].insert(lp[e[i].id].end(), e[i].logprobs.begin(), e[i].logprobs.end());
       if (e[i].finish != core::Finish::none) {
         fin[e[i].id] = e[i].finish;
         stop_tok[e[i].id] = e[i].stop_token;
@@ -1924,6 +1926,58 @@ void test_masked_cands() {
 
 // A request whose allowed candidates cannot decide its rows (sampled, top_k 20, a mask with ~10 allowed candidates)
 // goes back to full rows after a few misses, probing candidates now and then: output == full rows, few candidate fetches.
+bool same_logprob(const core::TokenLogprob &a, const core::TokenLogprob &b) {
+  const auto near = [](float x, float y) { return x == y || (std::isnan(x) && std::isnan(y)) || std::fabs(x - y) < 1e-4f; };  // nan: a row of -inf
+  bool ok = a.rank == b.rank && near(a.logprob, b.logprob) && a.top.size() == b.top.size();
+  for (size_t i = 0; ok && i < a.top.size(); ++i) ok = a.top[i].first == b.top[i].first && near(a.top[i].second, b.top[i].second);
+  return ok;
+}
+
+// The logprobs of a constrained request whose candidates cannot decide a row are those of the full row then read.
+void test_cand_fallback_logprobs() {
+  const int V = 4096;
+  for (const int depth : {3, 0}) {
+    std::vector<int32_t> toks[2];
+    std::vector<core::TokenLogprob> lp[2];
+    int calls = 0, full = 0;
+    for (int v = 0; v < 2; ++v) {
+      FakeModel fm(1, 4096, 16, V);
+      fm.rich = true;
+      fm.depth = depth;
+      fm.cand_T = v ? 32 : 0;
+      fm.dev_lp = true;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = false;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0.8f;
+      p.top_k = 20;
+      p.has_seed = true;
+      p.seed = 9;
+      p.max_tokens = 300;
+      p.ignore_eos = true;
+      p.logprobs = 5;
+      p.constraint = std::make_shared<HashMaskSpec>(V, 10, -1);
+      e.submit(1, prompt_of(3, 9), p);
+      c.wait(1, 60);
+      e.stop();
+      toks[v] = c.toks[1];
+      lp[v] = c.lp[1];
+      if (v) calls = fm.cand_calls, full = fm.logits_calls;
+    }
+    size_t wrong = 0;
+    const size_t n = std::min(lp[0].size(), lp[1].size());
+    for (size_t i = 0; i < n; ++i) wrong += !same_logprob(lp[0][i], lp[1][i]);
+    expect(toks[0].size() == 300 && toks[0] == toks[1] && lp[0].size() == 300 && lp[1].size() == 300 && calls > 0 && wrong == 0,
+           "masked cands: the logprobs are those of the full rows (" + std::to_string(wrong) + " of " + std::to_string(n) + " differ; " + std::to_string(calls) +
+               " candidate fetches, " + std::to_string(full) + " full-row fetches), depth " + std::to_string(depth) + (g_mask_sel ? ", selected under the mask" : ""));
+  }
+}
+
 void test_cand_fallback() {
   const int V = 4096;
   for (const int depth : {3, 0}) {  // speculative steps, and plain decode steps
@@ -9861,6 +9915,7 @@ int main() {
   test_constraint_note();
   test_framed_constraint();
   test_cand_fallback();
+  test_cand_fallback_logprobs();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();
   test_masked_trees();
@@ -9868,6 +9923,7 @@ int main() {
   test_jump_forward();
   test_grammar_draft_pick();
   test_cand_fallback();
+  test_cand_fallback_logprobs();
   g_mask_sel = false;
   test_tree_spec();
   test_early_events();
