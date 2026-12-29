@@ -21,6 +21,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/model/vision.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/finding.hpp"
@@ -33,13 +34,11 @@ class Fabric;
 namespace l0 {
 class Loader;
 }
-namespace arch {
-class VisionStore;
-namespace muse_glimmer {
+namespace arch::muse_glimmer {
 struct MuseVisionConfig;
-class MuseVisionStore;
-}  // namespace muse_glimmer
-}  // namespace arch
+class MuseVisionTower;
+using MuseVisionStore = ImageStore<MuseVisionTower>;
+}  // namespace arch::muse_glimmer
 }  // namespace xenithium
 
 namespace xenithium::serve {
@@ -119,8 +118,8 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
 // "server: vision..." the load line of an arch that loaded its tower.
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s);
 
-// Muse Glimmer's own tower. Kept as a parallel set of functions (rather than widening the Qwen VisionPlan /
-// VisionStore) so every existing Qwen35 / Qwen38 / Flint / Llama vision path stays byte-for-byte untouched.
+// Muse Glimmer's own tower: its plan (the tower and its image rows on every card), load and media hook. Its image rows
+// are the shared ImageStore (MuseVisionStore).
 struct MuseVisionPlan {
   bool on = false;
   arch::muse_glimmer::MuseVisionConfig vc;

@@ -39,6 +39,8 @@ struct VisionInput {
   std::vector<float> rope_cos, rope_sin;  // [gh * gw][head_dim / 2] in the half-split layout
   int patches_n() const { return gh * gw; }
   int tokens(int merge) const { return gh * gw / (merge * merge); }
+  // model::content_hash of the patches and grid: the same pixels at the same size give the same key.
+  [[nodiscard]] uint64_t content_key() const;
 };
 
 // Float RGB resized image (mistral_common resizes before normalising; no uint8 intermediate).

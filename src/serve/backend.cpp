@@ -386,7 +386,7 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);
   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
   for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
-    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows));
+    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.rows, v.vc.out_hidden));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
   }
   return v;
@@ -413,7 +413,7 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
   return hook;
 }
 
-// ---- Muse Glimmer's own tower (parallel to the Qwen path; nothing above this line changes for Qwen) -----------
+// ---- Muse Glimmer's own tower: its preprocessing, plan, load and hook ----
 
 namespace {
 
@@ -454,7 +454,7 @@ class MuseVisionHook final : public server::MediaHook {
     if (!muse_patchify(st_.config(), img, st_.max_pixels, in, err)) return false;
     auto lease = st_.add(std::move(in), err);
     if (!lease) {
-      status = err.rfind("no room", 0) == 0 ? 503 : 400;
+      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
       return false;
     }
     out.base = lease->base;
@@ -506,7 +506,7 @@ class MuseVisionHook final : public server::MediaHook {
       in.patches = arch::muse_glimmer::muse_pack_patches({rs.data() + t, static_cast<size_t>(T)}, P, T);
       auto lease = st_.add(std::move(in), err);
       if (!lease) {
-        status = err.rfind("no room", 0) == 0 ? 503 : 400;
+        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
         return false;
       }
       Tokens tk;
@@ -552,7 +552,7 @@ MuseVisionPlan muse_vision_plan(const Options &o, const model::ModelConfig &cfg,
   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / (v.vc.merge * v.vc.merge));
   for (int c = 0; c < cards; ++c) {
     v.bytes.push_back(MuseVisionTower::bytes_on(v.vc, v.max_patches, cards, c) +
-                      MuseVisionStore::pool_bytes(v.vc, v.rows, kMuseVisionProjectionOut));
+                      MuseVisionStore::pool_bytes(v.rows, kMuseVisionProjectionOut));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
   }
   return v;
@@ -564,6 +564,8 @@ std::unique_ptr<arch::muse_glimmer::MuseVisionStore> load_muse_vision(Fabric &fa
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
   auto tower = std::make_unique<MuseVisionTower>(fab, ck, vp.vc, vp.max_patches);
+  if (tower->out_dim() != kMuseVisionProjectionOut)  // the plan booked rows of this width
+    throw std::runtime_error("muse vision: projection width " + std::to_string(tower->out_dim()) + " != " + std::to_string(kMuseVisionProjectionOut));
   auto store = std::make_unique<MuseVisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
   log_muse_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

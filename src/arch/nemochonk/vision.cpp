@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <span>
 #include <string>
 
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/vision.hpp"
 
 #pragma clang fp contract(off)
 
@@ -289,6 +291,10 @@ bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixe
   if (!resize_image(vc, img, max_pixels, rs, err, workers)) return false;
   patchify_image(vc, rs, out, workers);
   return true;
+}
+
+uint64_t VisionInput::content_key() const {
+  return model::content_hash(std::span<const uint16_t>(patches.data(), patches.size()), gh, gw, /*video=*/false);
 }
 
 }  // namespace xenithium::arch::nemochonk

@@ -64,6 +64,8 @@ struct VisionInput {
   bool video = false;  // a video's temporal patch (two frames), named by the video token
   int patches_n() const { return gh * gw; }
   int tokens(int merge) const { return gh * gw / (merge * merge); }
+  // The key of its content (content_hash below): the same pixels at the same size give the same key.
+  [[nodiscard]] uint64_t content_key() const;
 };
 
 // smart_resize of the image processor (factor = patch x merge). false + err for an aspect ratio over 200.

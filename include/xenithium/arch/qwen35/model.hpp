@@ -52,6 +52,7 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
@@ -59,11 +60,9 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 
-namespace xenithium::arch {
-class VisionStore;
-namespace muse_glimmer {
-class MuseVisionStore;
-}
+namespace xenithium::arch::muse_glimmer {
+class MuseVisionTower;
+using MuseVisionStore = ImageStore<MuseVisionTower>;
 }
 
 namespace xenithium::arch::flint {

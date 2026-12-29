@@ -11,13 +11,15 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/kernels.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::nemochonk {
 
-class NemoVisionStore;
+class NemoVisionTower;
+using NemoVisionStore = ImageStore<NemoVisionTower>;
 
 inline constexpr int kMaxCards = 4;  // two or four cards
 

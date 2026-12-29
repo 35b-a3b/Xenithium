@@ -105,7 +105,7 @@ PixtralPlan pixtral_plan(const serve::Options &o, const model::ModelConfig &cfg,
   v.max_patches = static_cast<int>(cap / pp / mm * mm);
   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
   for (int c = 0; c < cards; ++c) {
-    v.bytes.push_back(NemoVisionTower::bytes_on(v.vc, v.max_patches, cards, c) + NemoVisionStore::pool_bytes(v.vc, v.rows));
+    v.bytes.push_back(NemoVisionTower::bytes_on(v.vc, v.max_patches, cards, c) + NemoVisionStore::pool_bytes(v.rows, v.vc.out_hidden));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / kBytesPerGib);
   }
   return v;

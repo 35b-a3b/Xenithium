@@ -52,15 +52,13 @@
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
 
-namespace xenithium::arch {
-class VisionStore;
-}
 namespace xenithium::kernels {
 struct QuadOwnerSum;
 }

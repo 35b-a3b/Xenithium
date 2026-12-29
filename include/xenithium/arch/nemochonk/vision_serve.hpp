@@ -7,12 +7,14 @@
 #include <memory>
 #include <vector>
 
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/serve/backend.hpp"
 
 namespace xenithium::arch::nemochonk {
 
-class NemoVisionStore;
+class NemoVisionTower;
+using NemoVisionStore = ImageStore<NemoVisionTower>;
 
 struct PixtralPlan {
   bool on = false;
