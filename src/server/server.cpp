@@ -352,6 +352,18 @@ struct XgRequest {
   bool client_text = true;     // the source holds text a client wrote (SpecCache::Lane::single)
 };
 
+// A request's structured output as prepare() read it, for attach_constraint to compile.
+struct ConstraintRequest {
+  Value schema;  // the JSON schema; with raw_choice, an object whose "enum" holds the choices
+  bool raw_choice = false;
+  XgRequest xg;
+  std::string calls_only;       // tool_choice required in the chat format's own calls (the JSON when that has no grammar in time)
+  std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
+};
+
+// Where prepare() left a request: ready to commit, or refused (Prepared::err).
+enum class PrepareStep : uint8_t { ready, refused };
+
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
 // the decoded text must follow; guided_regex / guided_grammar, structured_outputs regex / grammar / structural_tag
 // and response_format structural_tag become an xgrammar request (`xg`).
@@ -711,6 +723,16 @@ struct Server::Impl final : core::EventSink {
     // The client left while the job waited or ran (close_conn): prepare stops before its next image or video, so a
     // gone client's media work frees its lane at the part it is on.
     std::atomic<bool> abandoned{false};
+    std::chrono::steady_clock::time_point prep_started{};  // prep_s counts from here
+    std::optional<ConstraintRequest> constraint_request;   // the structured output asked for (attach_constraint)
+
+    // `e` is the answer instead of a generation.
+    PrepareStep refuse(ApiError e) {
+      err = std::move(e);
+      err.anthropic = anthropic;
+      return PrepareStep::refused;
+    }
+    [[nodiscard]] double seconds_preparing() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - prep_started).count(); }
   };
 
   Config cfg;
@@ -1084,7 +1106,7 @@ struct Server::Impl final : core::EventSink {
         if (p->media_lane) ++media_running;
       }
       const bool media_lane = p->media_lane;
-      p->ok = prepare(*p);
+      p->ok = prepare(*p) == PrepareStep::ready;
       if (media_lane) {
         {
           std::lock_guard<std::mutex> lk(prep_mu);
@@ -1126,7 +1148,7 @@ struct Server::Impl final : core::EventSink {
     p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
-      p->ok = prepare(*p);
+      p->ok = prepare(*p) == PrepareStep::ready;
       if (p->ok) commit(c, *p);
       else send_error(c, p->err, p->ka);
       return;
@@ -2474,15 +2496,11 @@ struct Server::Impl final : core::EventSink {
 
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
-  // inline with prepare_threads 0. False: p.err is the answer.
-  bool prepare(Prepared& p) {
-    const auto t_prep = std::chrono::steady_clock::now();
+  // inline with prepare_threads 0. Refused: p.err is the answer.
+  PrepareStep prepare(Prepared& p) {
+    p.prep_started = std::chrono::steady_clock::now();
     const bool chat = p.chat;
-    auto send_error = [&p](const ApiError& e) {
-      p.err = e;
-      p.err.anthropic = p.anthropic;
-      return false;
-    };
+    auto send_error = [&p](const ApiError& e) { return p.refuse(e); };
     Value r;
     std::string perr;
     if (!json::parse(p.body, r, &perr) || !r.is_object())
@@ -2935,82 +2953,13 @@ struct Server::Impl final : core::EventSink {
             break;
           }
     }
-    if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
-      const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
-      const int32_t after = chat && thinking && !headers ? think_end : -1;
-      auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
-        ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
-        if (c.busy) e.retry_after_s = 1;
-        return send_error(e);
-      };
-      SpecCache::Result own;
-      if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
-      if (own.spec) {
-        sp.constraint = own.spec;
-        forced = 0;  // read as any reply's calls
-      } else if (headers && !framed) {
-        // a reply that goes on inside a message has no header to follow: unconstrained
-      } else if (xg.on) {
-        // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
-        // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
-        text::StartWith with;
-        if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
-        const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
-        sp.constraint = c.spec;
-        sp.constraint_optional = xg.server_chosen;
-        // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
-        // request unconstrained (reported once) instead of failing it
-        if (!sp.constraint && xg.server_chosen) {
-          static std::once_flag told;
-          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
-        } else if (!sp.constraint) {
-          return refuse(c, xg.param);
-        }
-      } else {
-        const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-        // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
-        const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
-        SpecCache::Result c = constraint_for(s, raw_choice, after);
-        const SpecCache::Result without = c;
-        if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
-        // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
-        // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
-        // tool call goes on without the rule: the call is what the client asked for.
-        const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
-        if (!dropped.empty()) {
-          c.err = "the schema rule " + dropped + " cannot be enforced";
-        } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
-          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
-          if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
-          c = std::move(x);
-          // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
-          // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
-          if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
-            static std::once_flag told;
-            std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
-            c = without;
-          }
-        }
-        sp.constraint = c.spec;
-        if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
-      }
-      // no </think> to wait for: the format is the answer message's, after the reasoning message
-      bool either = false;
-      // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
-      const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
-      if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
-        const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
-        // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
-        if (c.busy) {
-          static std::once_flag told;
-          std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
-        }
-        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
-      }
-      if (framed && thinking && !headers && !either)
-        sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
-    }
+    if (constrained)
+      p.constraint_request = ConstraintRequest{.schema = std::move(constraint_schema),
+                                               .raw_choice = raw_choice,
+                                               .xg = std::move(xg),
+                                               .calls_only = std::move(calls_only),
+                                               .calls_or_answer = std::move(calls_or_answer)};
+    if (attach_constraint(p) == PrepareStep::refused) return PrepareStep::refused;
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
     if (!chat && !read_bool(r, "echo", echo, err)) return send_error(err);
@@ -3022,8 +2971,94 @@ struct Server::Impl final : core::EventSink {
     if (sp.prompt_logprobs >= 0 && !model.prompt_logprobs)
       return send_error({400, "prompt logprobs (prompt_logprobs, or echo with logprobs) are not supported by this engine yet",
                             "BadRequestError", "prompt_logprobs"});
-    p.prep_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prep).count();
-    return true;
+    p.prep_s = p.seconds_preparing();
+    return PrepareStep::ready;
+  }
+
+  // The request's structured output as a constraint on p.sp, its specs from the cache or compiled here.
+  PrepareStep attach_constraint(Prepared& p) {
+    if (!p.constraint_request) return PrepareStep::ready;
+    const auto& [constraint_schema, raw_choice, xg, calls_only, calls_or_answer] = *p.constraint_request;
+    const bool chat = p.chat, thinking = p.thinking;
+    const std::vector<int32_t>& prompt = p.prompt;
+    int& forced = p.forced;
+    core::SamplingParams& sp = p.sp;
+    // a thinking chat is constrained after its reasoning ends (</think>)
+    const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
+    const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
+    const int32_t after = chat && thinking && !headers ? think_end : -1;
+    auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
+      ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
+      if (c.busy) e.retry_after_s = 1;
+      return p.refuse(e);
+    };
+    SpecCache::Result own;
+    if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
+    if (own.spec) {
+      sp.constraint = own.spec;
+      forced = 0;  // read as any reply's calls
+    } else if (headers && !framed) {
+      // a reply that goes on inside a message has no header to follow: unconstrained
+    } else if (xg.on) {
+      // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
+      // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
+      text::StartWith with;
+      if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
+      const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
+      sp.constraint = c.spec;
+      sp.constraint_optional = xg.server_chosen;
+      // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
+      // request unconstrained (reported once) instead of failing it
+      if (!sp.constraint && xg.server_chosen) {
+        static std::once_flag told;
+        std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
+      } else if (!sp.constraint) {
+        return refuse(c, xg.param);
+      }
+    } else {
+      const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+      // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
+      const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
+      SpecCache::Result c = constraint_for(s, raw_choice, after);
+      const SpecCache::Result without = c;
+      if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
+      // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
+      // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
+      // tool call goes on without the rule: the call is what the client asked for.
+      const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
+      if (!dropped.empty()) {
+        c.err = "the schema rule " + dropped + " cannot be enforced";
+      } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
+        SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
+        if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
+        c = std::move(x);
+        // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
+        // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
+        if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
+          c = without;
+        }
+      }
+      sp.constraint = c.spec;
+      if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
+    }
+    // no </think> to wait for: the format is the answer message's, after the reasoning message
+    bool either = false;
+    // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
+    const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
+    if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
+      const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
+      // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
+      if (c.busy) {
+        static std::once_flag told;
+        std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
+      }
+      if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
+    }
+    if (framed && thinking && !headers && !either)
+      sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
+    return PrepareStep::ready;
   }
 
   // The loop thread's part: the queue cap, the Gen, the stream head, submit.
