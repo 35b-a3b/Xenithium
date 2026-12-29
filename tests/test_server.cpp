@@ -6086,9 +6086,9 @@ void test_responses(const std::string &tokdir) {
     json::Value req, chat_req;
     std::string e, param;
     std::vector<std::string> left_out;
-    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"namespace\"}]}", req, &e);
+    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"image_generation\"}]}", req, &e);
     const bool ok = parsed && xenithium::server::responses::to_chat(req, chat_req, e, param, &left_out);
-    expect(ok && left_out == std::vector<std::string>{"web_search", "namespace"}, "responses: to_chat names the tool types it left out");
+    expect(ok && left_out == std::vector<std::string>{"web_search", "image_generation"}, "responses: to_chat names the tool types it left out");
   }
   {  // a malformed tool is refused, not left out; so is a forced call when no function tool is left
     const std::string fn = "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
@@ -6101,6 +6101,7 @@ void test_responses(const std::string &tokdir) {
         {"a tool without a type", "\"tools\":[" + fn + ",{\"name\":\"lost\"}]", 400},
         {"a tool with an empty type", "\"tools\":[{\"type\":\"\",\"name\":\"lost\"}]", 400},
         {"a tool that is a string", "\"tools\":[\"get_weather\"]", 400},
+        {"a namespace without its tools", "\"tools\":[{\"type\":\"namespace\",\"name\":\"goals\"}]", 400},
         {"only web_search, a call required", search + ",\"tool_choice\":\"required\"", 400},
         {"only web_search, a function named", search + ",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}", 400},
         {"only web_search, tool_choice auto", search + ",\"tool_choice\":\"auto\"", 200},
@@ -6112,7 +6113,7 @@ void test_responses(const std::string &tokdir) {
       expect(st == c.status, "server: /v1/responses: " + std::string(c.what) + " -> " + std::to_string(c.status) + " (" + std::to_string(st) + ")");
     }
   }
-  {  // hosted and grouped tools are left out of the prompt, the function tool beside them is kept
+  {  // hosted tools are left out of the prompt; a namespace's members are offered under "namespace.name"
     int st = 0;
     post(r.base + "/v1/responses",
          "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},"
@@ -6121,10 +6122,11 @@ void test_responses(const std::string &tokdir) {
          &st);
     const std::string prompt = last_prompt();
     const bool kept = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
-    const bool left_out = prompt.find("create_goal") == std::string::npos && prompt.find("web_search") == std::string::npos;
-    expect(st == 200 && kept && left_out,
-           "server: /v1/responses leaves web_search and namespace tools out of the prompt and keeps the function tool (" + std::to_string(st) +
-               std::string(kept ? "" : " no-function-tool") + (left_out ? "" : " not-left-out") + ")");
+    const bool grouped = prompt.find("\"name\": \"goals.create_goal\"") != std::string::npos;
+    const bool left_out = prompt.find("web_search") == std::string::npos;
+    expect(st == 200 && kept && grouped && left_out,
+           "server: /v1/responses leaves web_search out of the prompt and offers function and namespace tools (" + std::to_string(st) +
+               std::string(kept ? "" : " no-function-tool") + (grouped ? "" : " no-namespace-tool") + (left_out ? "" : " not-left-out") + ")");
   }
   {  // streaming: the event sequence
     const auto res = xenithium::http::request("POST", r.base + "/v1/responses",
@@ -6202,6 +6204,107 @@ void test_responses_tools(const std::string &tokdir) {
   expect(res.status == 200 && added_name == "get_weather" && streamed == "{\"city\": \"Paris\"}" && done_args == streamed && !ev.empty() &&
              ev.back().first == "response.completed",
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
+}
+
+// The tools as Codex sends them: declared in an additional_tools input item, grouped in namespaces ("functions" is the
+// default one), one of them "custom" (raw text in place of JSON arguments).
+const std::string kCodexTools =
+    "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":["
+    "{\"type\":\"namespace\",\"name\":\"functions\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run code.\","
+    "\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: SOURCE\"}}]},"
+    "{\"type\":\"namespace\",\"name\":\"clock\",\"tools\":[{\"type\":\"function\",\"name\":\"sleep\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"}}}}]}]}";
+
+// The input items and the tools of a Codex conversation, as the chat request they mean.
+void test_responses_codex_translation() {
+  const std::string input =
+      "{\"input\":[" + kCodexTools +
+      ",{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"},"
+      "{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"text(1)\\n\"},"
+      "{\"type\":\"function_call\",\"call_id\":\"c2\",\"namespace\":\"clock\",\"name\":\"sleep\",\"arguments\":\"{}\"},"
+      "{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":[{\"type\":\"input_text\",\"text\":\"one\"}]},"
+      "{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"slept\"}]}";
+  json::Value req, chat;
+  std::string err, param;
+  xenithium::server::responses::ToolNames names;
+  const bool ok = json::parse(input, req, &err) && xenithium::server::responses::to_chat(req, chat, err, param, nullptr, &names);
+  const std::string got = json::dump(chat);
+  auto has = [&](const std::string &part) { return got.find(part) != std::string::npos; };
+  expect(ok && has("\"name\":\"exec\"") && has("\"name\":\"clock.sleep\"") && has("start: SOURCE"),
+         "responses: additional_tools become chat tools, namespaced ones by \"namespace.name\" (" + err + ")");
+  const json::Value *messages = ok ? chat.get_array("messages") : nullptr;
+  const json::Value *calls = messages && messages->arr.size() == 4 ? messages->arr[1].get_array("tool_calls") : nullptr;
+  expect(calls && calls->arr.size() == 2 && has("\"arguments\":\"{\\\"input\\\": \\\"text(1)\\\\n\\\"}\"") &&
+             has("\"content\":[{\"type\":\"text\",\"text\":\"one\"}]"),
+         "responses: past custom and namespaced calls share one assistant turn, outputs become tool messages (" + got.substr(0, 400) + ")");
+  json::Value mail, mailed;
+  const std::string agent =
+      "{\"input\":[{\"type\":\"agent_message\",\"author\":\"/root/a\",\"recipient\":\"/root\",\"content\":["
+      "{\"type\":\"input_text\",\"text\":\"Payload: \"},{\"type\":\"encrypted_content\",\"encrypted_content\":\"done\"}]}]}";
+  const bool read = json::parse(agent, mail, &err) && xenithium::server::responses::to_chat(mail, mailed, err, param);
+  expect(read && json::dump(mailed).find("{\"role\":\"user\",\"content\":\"Payload: done\"}") != std::string::npos,
+         "responses: an agent_message is input text of the turn (" + err + ")");
+  const auto exec = xenithium::server::responses::resolve_tool(names, "exec");
+  const auto sleep = xenithium::server::responses::resolve_tool(names, "clock.sleep");
+  expect(exec.custom && exec.name == "exec" && exec.ns.empty() && !sleep.custom && sleep.name == "sleep" && sleep.ns == "clock",
+         "responses: a prompt name resolves to its tool, its namespace and kind");
+  expect(xenithium::server::responses::custom_input("{\"input\": \"a\\nb\"}") == "a\nb" &&
+             xenithium::server::responses::custom_input("raw text") == "raw text",
+         "responses: a custom call's input is read from its arguments, else they are the input");
+}
+
+// The same tools served: the model's calls come back as the items Codex dispatches, whole and streamed.
+void test_responses_codex_calls(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script =
+      "ok</think><tool_call>\n<function=exec>\n<parameter=input>\ntext(1)\n</parameter>\n</function>\n</tool_call>\n"
+      "<tool_call>\n<function=clock.sleep>\n<parameter=ms>\n5\n</parameter>\n</function>\n</tool_call>";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 3;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string input = "\"input\":[" + kCodexTools + ",{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}]";
+  // the two calls, as their items say them
+  auto calls_of = [](const std::vector<const json::Value *> &items) {
+    std::string s;
+    for (const json::Value *it : items) {
+      auto field = [&](const char *k) { return it->get_string(k) ? *it->get_string(k) : std::string("-"); };
+      s += field("type") + " " + field("namespace") + " " + field("name") + " " + field("input") + " " + field("arguments") + ";";
+    }
+    return s;
+  };
+  const std::string want = "custom_tool_call - exec text(1) -;function_call clock sleep - {\"ms\": 5};";
+  int st = 0;
+  const auto v = post(r.base + "/v1/responses", "{" + input + "}", &st);
+  std::vector<const json::Value *> items;
+  if (const json::Value *out = v.get_array("output"))
+    for (const auto &it : out->arr)
+      if (it.get_string("type") && it.get_string("type")->ends_with("_call")) items.push_back(&it);
+  expect(st == 200 && calls_of(items) == want, "server: /v1/responses: custom and namespaced calls (" + calls_of(items) + ")");
+  const auto res = xenithium::http::request("POST", r.base + "/v1/responses", "{\"stream\":true," + input + "}", 30);
+  const auto ev = sse_events(res.body);
+  std::vector<const json::Value *> done;
+  std::string custom_delta, function_delta;
+  for (const auto &[type, e] : ev) {
+    if (type == "response.custom_tool_call_input.delta" && e.get_string("delta")) custom_delta += *e.get_string("delta");
+    if (type == "response.function_call_arguments.delta" && e.get_string("delta")) function_delta += *e.get_string("delta");
+    if (type == "response.output_item.done")
+      if (const json::Value *it = e.get_object("item"); it && it->get_string("type")->ends_with("_call")) done.push_back(it);
+  }
+  expect(res.status == 200 && calls_of(done) == want && custom_delta == "text(1)" && function_delta == "{\"ms\": 5}" && !ev.empty() &&
+             ev.back().first == "response.completed",
+         "server: /v1/responses stream: custom input and function arguments deltas, done items (" + calls_of(done) + ")");
 }
 
 // POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
@@ -9996,6 +10099,8 @@ int main() {
   test_media_lane(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_responses_codex_translation();
+  test_responses_codex_calls(dir);
   test_messages_translation();
   test_messages(dir);
   test_messages_tools(dir);

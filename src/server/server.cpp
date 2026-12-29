@@ -701,6 +701,7 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    responses::ToolNames resp_tool_names;  // what the prompt's tool names stand for (namespaced, custom)
     bool anthropic = false;   // POST /v1/messages (or /v1/messages/count_tokens)
     bool count_only = false;  // /v1/messages/count_tokens: the prompt's token count, no generation
     std::string client;  // who sent it (Impl::client_of)
@@ -2466,7 +2467,7 @@ struct Server::Impl final : core::EventSink {
       if (left_out_seen.size() >= kMaxTypes) return;
       const std::string cut = type.substr(0, kMaxTypeBytes);
       if (!left_out_seen.insert(cut).second) continue;
-      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function tools are served (logged once per type)\n",
+      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function, custom and namespace tools are offered (logged once per type)\n",
                    json::dump(Value::string(cut)).c_str());
     }
   }
@@ -2492,7 +2493,7 @@ struct Server::Impl final : core::EventSink {
       Value chat_req;
       std::string rerr, rparam;
       std::vector<std::string> left_out;
-      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out)) return send_error({400, rerr, "BadRequestError", rparam});
+      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out, &p.resp_tool_names)) return send_error({400, rerr, "BadRequestError", rparam});
       log_left_out_tools(left_out);
       p.resp_request = std::move(r);
       r = std::move(chat_req);
@@ -3101,6 +3102,7 @@ struct Server::Impl final : core::EventSink {
       g->meta.model = model.name;
       g->meta.created = g->created;
       g->meta.request = std::move(p.resp_request);
+      g->meta.tool_names = std::move(p.resp_tool_names);
       g->meta.temperature = sp.temperature;
       g->meta.top_p = sp.top_p;
       g->meta.max_output_tokens = sp.max_tokens;
@@ -3634,7 +3636,7 @@ struct Server::Impl final : core::EventSink {
     const Choice& ch = *g.choices[0];
     std::vector<responses::Call> calls;
     for (const auto& k : ch.calls) calls.push_back({k.id, k.name, k.arguments});
-    output = responses::output_items(ch.reasoning, ch.content, ch.lp_content, g.top_n >= 0, calls);
+    output = responses::output_items(ch.reasoning, ch.content, ch.lp_content, g.top_n >= 0, calls, g.meta.tool_names);
     const long long reasoning = ch.reasoning.empty() ? 0 : static_cast<long long>(tok.encode(ch.reasoning).size());
     use = responses::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens, reasoning);
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
@@ -3867,7 +3869,7 @@ struct Server::Impl final : core::EventSink {
               g.rstream.content(x.text, g.pending_lp, sse);
               if (!x.text.empty()) g.pending_lp.clear();
               break;
-            case text::Delta::tool_start: g.rstream.tool_start(x.text, x.index, sse); break;
+            case text::Delta::tool_start: g.rstream.tool_start(responses::resolve_tool(g.meta.tool_names, x.text), x.index, sse); break;
             case text::Delta::tool_args: g.rstream.tool_args(x.text, sse); break;
           }
         }
