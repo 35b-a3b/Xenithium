@@ -31,8 +31,10 @@ catalog (`src/settings/catalog/`): a setting's key, flag, default, range and des
 tables are generated (`build/xenithium-settings docs --write`); the text around them is not.
 
 The script refuses to start when a xenithium-server is already running, when the port is in use, or (for the GPU
-engine) when another Docker container is running (this project's own are not counted): the cards must be free. When it
-cannot ask Docker (the compose `server` service has no Docker socket), it says so and starts.
+engine) when another Docker container can reach a GPU: the cards must be free. A container can when it is privileged,
+has `/dev/dri` or all of `/dev` as a device or mount, or has a device cgroup rule or device request that could give
+one; others, and this project's own, are not counted. When the script cannot ask Docker (the compose `server` service
+has no Docker socket), it says so and starts.
 
 In the tables below, a **Gives:** line names what a value improves and a **Takes:** line what it costs (speed, VRAM,
 the KV pool, host RAM, exactness of the output). Speeds depend on the machine and the traffic: measure yours with
