@@ -128,6 +128,9 @@ struct DenseSpec {
   Store store = Store::raw;
   W4Layout w4_layout = W4Layout::ct;
   int w4_group = 128;  // k per scale (ct_zp: the checkpoint's group size)
+  // ct_zp only: a symmetric checkpoint (codes q in 0..15 meaning q - 8, no `weight_zero_point` tensor; arch gemma4). It
+  // is held as ct_zp with every zero point 8, so the group-32 GEMMs run it as they are.
+  bool w4_sym = false;
   std::vector<int64_t> sections;  // empty = one section (the whole leading dim)
   // Tensors whose rows follow this one's in the same device matrix (same columns and dtype),
   // stored under `name`; replicated or row-split matrices (under a rows split each appended
