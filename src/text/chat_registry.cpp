@@ -46,6 +46,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "muse_glimmer") return make_chat_format(ChatTemplate::muse_glimmer);
   // Mistral 5 NemoChonk (Tekken v15): segmented [SYSTEM_PROMPT]/[MODEL_SETTINGS]/[INST] + [THINK]/[/THINK]
   if (format_id == "nemochonk" || format_id == "mistral_v15") return make_chat_format(ChatTemplate::mistral_v15);
+  // Gemma 4: thought channels, <|tool_call> calls; the prompts from the checkpoint's chat_template.jinja
+  if (format_id == "gemma4") return make_chat_format(ChatTemplate::gemma4);
   return nullptr;
 }
 

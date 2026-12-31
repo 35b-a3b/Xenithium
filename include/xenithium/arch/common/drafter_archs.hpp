@@ -20,6 +20,9 @@ inline bool is_dspine_arch(std::string_view a) {
 }
 inline bool is_block_drafter_arch(std::string_view a) { return a == kDFlash2Arch || is_dspine_arch(a); }
 
+// Gemma 4's drafter checkpoint (`gemma4_assistant`): not a block drafter, read by arch gemma4 alone.
+inline constexpr std::string_view kGemma4AssistantArch = "Gemma4AssistantForCausalLM";
+
 // Whether a config.json's text names an architecture (the folder scans' test: no parse).
 inline bool config_names(std::string_view config, std::string_view arch) { return config.find("\"" + std::string(arch) + "\"") != std::string_view::npos; }
 // A block drafter (DFlash 2 or DSpine).
@@ -29,6 +32,8 @@ inline bool names_block_drafter(std::string_view config) {
     if (config_names(config, n)) return true;
   return false;
 }
+// Any drafter XEN_DRAFTER_MODEL takes (each runtime checks its own kind at load).
+inline bool names_drafter(std::string_view config) { return names_block_drafter(config) || config_names(config, kGemma4AssistantArch); }
 
 // "DFlash2DraftModel, DFlashDraftModel or DSpineDraftModel", for messages
 inline std::string block_drafter_arch_names() {

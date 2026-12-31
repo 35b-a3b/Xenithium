@@ -232,4 +232,7 @@ std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, 
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 
+// Gemma 4: thought channels and <|tool_call>call:NAME{...} calls. suppress: tool_choice "none".
+std::unique_ptr<text::OutputParser> make_gemma4_parser(bool tools, const Value *schemas, bool suppress = false);
+
 }  // namespace xenithium:text:chat:detail
