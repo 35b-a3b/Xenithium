@@ -112,6 +112,7 @@ xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-span GPU TIMEOUT 300 LIBS xenithium_kernels)
 xenithium_test(norm-join GPU LIBS xenithium_kernels)  # the gain norms and post-norm joins == their host references, bit for bit
 xenithium_test(geglu GPU LIBS xenithium_kernels)  # the GeGLU == its host reference, bit for bit; its table vs gelu_tanh in double
+xenithium_test(moe-g32 GPU LIBS xenithium_kernels)  # int4 group-32 experts with a GeGLU: the router and the experts vs their host references (exact inputs bit for bit)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
