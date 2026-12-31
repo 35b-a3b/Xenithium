@@ -7,9 +7,9 @@
 # which slows a kernel that does not spill. Both libraries are shared: their device code is compiled once per build.
 
 xenithium_kernel_family(gemm
-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
+  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp geglu.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp
-  REF     lora_ref.cpp w4a16_ref.cpp)
+  REF     lora_ref.cpp w4a16_ref.cpp geglu_ref.cpp)
 xenithium_kernel_family(attention
   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
   XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp gqa_span.cpp
