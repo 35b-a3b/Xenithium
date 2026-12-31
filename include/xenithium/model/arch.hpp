@@ -62,6 +62,7 @@ struct DeployParams {
   bool kv_v4 = false;  // with kv_bytes 1: V as 4-bit codes (qwen38's int8-v4 KV)
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
   int64_t kv_tokens = 0;  // KV tokens held in all (a shared pool); 0 = context x seqs
+  int prefill_rows = 0;  // rows of the largest prompt call, for a runtime whose KV depends on it (a ring per sliding layer); 0 = its default
   double unique_experts = 0;  // routed experts touched per layer per step; 0 = independent-routing estimate
   // The part of every routed expert the card that reads the most holds (its span of the expert's columns over all of
   // them): the decode floor's expert bytes are that card's. 0 = 1 / cards, the equal split.
