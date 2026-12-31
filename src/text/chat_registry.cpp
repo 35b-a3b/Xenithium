@@ -59,6 +59,10 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
     return nullptr;
   }
   if (source == "builtin") {
+    if (!base->built_in()) {
+      say(std::string(format_id) + " has no built-in renderer: its prompts are the checkpoint's chat template");
+      return nullptr;
+    }
     say("built-in renderer (" + std::string(format_id) + ")");
     return base;
   }
@@ -83,7 +87,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
     from = std::string(source);
   }
   if (tpl.empty()) {
-    if (source == "jinja") {
+    if (source == "jinja" || !base->built_in()) {
       say("the checkpoint ships no chat template");
       return nullptr;
     }
@@ -93,7 +97,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
   std::string err;
   auto t = jinja::Template::parse(tpl, &err);
   if (!t) {
-    if (source != "auto") {
+    if (source != "auto" || !base->built_in()) {
       say(from + " does not parse: " + err);
       return nullptr;
     }

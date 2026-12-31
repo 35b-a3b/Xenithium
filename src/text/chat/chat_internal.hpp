@@ -49,6 +49,7 @@ struct Message {
   const Value *reasoning = nullptr;
   std::vector<ToolCall> calls;
   const Value *tool_call_id = nullptr;  // a tool message's tool_call_id, as sent
+  bool plain = false;  // the content was sent as one string, not as parts
 
   // What the template's render_content prints: the parts with no separator.
   std::string content() const {

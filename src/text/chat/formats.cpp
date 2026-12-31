@@ -1104,7 +1104,7 @@ class JinjaChat final : public text::ChatFormat {
     for (const auto &m : msgs) {
       Value o = Value::object();
       o.set("role", Value::string(m.role));
-      if (parts) {
+      if (parts && !(m.plain && base_->plain_content())) {
         Value c = Value::array();
         for (size_t k = 0; k < m.parts.size(); ++k) {
           Value part = Value::object();
