@@ -22,7 +22,8 @@ xenithium_kernel_family(moe
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_rows_fp8_blk.cpp
   REF     moe_cpu.cpp fp8_experts.cpp tp_blob.cpp)
 xenithium_kernel_family(residual
-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp)
+  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp norm_join.cpp
+  REF     norm_join_ref.cpp)
 xenithium_kernel_family(embed
   SOURCES embed_aff.cpp ple.cpp
   REF     ple_ref.cpp)
@@ -36,8 +37,10 @@ xenithium_kernel_family(encoder
   SOURCES vit.cpp
   XL      vit_onednn.cpp vit_attn_xmx.cpp
   REF     vit_ref.cpp)
-# the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# the vision encoder's own kernels and the norm joins keep their header's rounding points on the card (no contraction /
+# reassociation): their gates compare with the host references bit for bit
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp ${CMAKE_CURRENT_SOURCE_DIR}/residual/norm_join.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests. Position-independent:
 # the shared kernel library links the few packers its kernels call (bf16 conversions, the W4 row packer).
