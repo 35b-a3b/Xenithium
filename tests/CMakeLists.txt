@@ -109,6 +109,7 @@ xenithium_test(muse-page-select GPU LIBS xenithium_kernels)  # opens no device (
 set_tests_properties(muse-page-select PROPERTIES LABELS host)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-span GPU TIMEOUT 300 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
