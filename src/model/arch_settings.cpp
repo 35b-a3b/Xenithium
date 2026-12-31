@@ -23,14 +23,7 @@ std::string read_text(const std::string &path) {
 }
 
 // A block drafter's config.json names its architecture (DFlash 2 or DSpine): the server's test, on the text.
-bool names_block_drafter(const std::string &dir) {
-  const std::string text = read_text(dir + "/config.json");
-  const auto names = [&](std::string_view n) { return text.find("\"" + std::string(n) + "\"") != std::string::npos; };
-  if (names(arch::kDFlash2Arch)) return true;
-  for (const auto n : arch::kDSpineArchs)
-    if (names(n)) return true;
-  return false;
-}
+bool names_block_drafter(const std::string &dir) { return arch::names_block_drafter(read_text(dir + "/config.json")); }
 
 // A trained bank: safetensors with the selector's indexer tensors, not a checkpoint.
 bool holds_trained_bank(const std::string &dir) {
